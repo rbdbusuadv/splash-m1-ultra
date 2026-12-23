@@ -10,19 +10,39 @@ A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/spla
 
 Wall time includes the request and response, excluding model load and warm-up. Compare builds within each model. The tokenisers fit different amounts of source text into the same token budget.
 
+### Unified 128K build under review
+
+**All three models ran on the same executable and two Metal libraries.** Qwen4 and Muse matched the archived output byte for byte. Percentages show the change from that model's historical Splash build.
+
+| Model | Build | Runs | Prefill tokens/s | Generation tokens/s | First token | Wall time | Peak engine memory |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B Unbound oQ45 | Splash M1 unified | 2 | 1,317.18 (-0.07%) | 124.51 (-6.42%) | 99.51 s | 100.59 s | 25.27 GiB |
+| Muse Glimmer 1.5 30B Q4_K | Splash M1 unified | 1 | 219.78 (+1.02%) | 55.76 (-0.18%) | 596.37 s | 598.70 s | 19.37 GiB |
+| Mistral 5 Nano 95B-A7B Unbound MXFP4_MOE | Splash M1 unified | 2 | 763.47 (-0.04%) | 44.87 (-0.92%) | 171.68 s | 174.55 s | 50.47 GiB |
+
+The original Qwen4 build also fell below its historical generation rate. In two fresh pairs, unified generation was 124.51 tokens/s against 124.62 on the original (-0.09%). Muse finished 6.10 seconds sooner in its single trial.
+
+**Nano needs investigation.** The fresh original Nano build reproduced the archive. Both unified runs agreed with each other and differed from the original. Each Nano trial recorded one failure to save replay state for a future turn. The cold responses were complete. Cached Nano follow-ups remain unverified.
+
+The [full comparison, build hashes and reproduction steps](docs/unified-m1.md) include the remaining native and installer test failures. This branch is a review candidate.
+
+### Historical 128K results
+
+The following measurements used the earlier, model-specific builds.
+
 | Model | Build | Runs | Prefill tokens/s | Generation tokens/s | Wall time | Peak engine memory |
 |---|---|---:|---:|---:|---:|---:|
 | Qwen4-35B-A3B Unbound oQ45 | Splash 1.8.2-m1 | 2 | 1,197.59 | 113.70 | 110.62 s | 24.69 GiB |
-| Qwen4-35B-A3B Unbound oQ45 | **M1 Ultra** | 2 | **1,318.09** | **133.05** | **100.45 s** | 25.27 GiB |
+| Qwen4-35B-A3B Unbound oQ45 | **Splash M1 (Qwen4 tuned)** | 2 | **1,318.09** | **133.05** | **100.45 s** | 25.27 GiB |
 | Muse Glimmer 1.5 30B Q4_K | llama.cpp Metal | 1 | 133.77 | 15.39 | 988.18 s | Unrecorded |
-| Muse Glimmer 1.5 30B Q4_K | **Splash v6** | 1 | **217.56** | **55.86** | **604.79 s** | 19.40 GiB |
-| Mistral 5 Nano 95B-A7B Unbound MXFP4_MOE | **Splash M1 Nano** | 1 | **763.81** | **45.28** | **174.48 s** | 50.47 GiB |
+| Muse Glimmer 1.5 30B Q4_K | **Splash M1 (Muse v6)** | 1 | **217.56** | **55.86** | **604.79 s** | 19.40 GiB |
+| Mistral 5 Nano 95B-A7B Unbound MXFP4_MOE | **Splash M1 (Nano)** | 1 | **763.81** | **45.28** | **174.48 s** | 50.47 GiB |
 
 **[Qwen4 at 128K](docs/m1-ultra.md)** finished 10.17 seconds sooner. Median prefill improved 10.06% and generation improved 17.02%. Time to first token fell from 109.45 to 99.44 seconds. Peak engine memory rose by 0.58 GiB. The second pair reversed the run order. All four answers matched byte for byte.
 
 **[Muse Glimmer 1.5 at 128K](docs/muse-1.5.md)** finished 6 minutes 23 seconds sooner. Prefill throughput rose 62.64%. Each engine ran once. Splash used BF16 KV with DFlash and llama.cpp used F16 KV without DFlash. These measurements compare the complete configurations.
 
-**[Mistral 5 Nano Unbound at 128K](docs/mistral-5-nano.md)** returned its first token in 171.61 seconds using direct decoding without a draft model. This branch includes the Nano benchmark client. Repeating the run requires a separate Nano-compatible build.
+**[Mistral 5 Nano Unbound at 128K](docs/mistral-5-nano.md)** returned its first token in 171.61 seconds using direct decoding without a draft model. The archived run used a dedicated Nano build. The unified candidate includes Nano support.
 
 ### Reproduce the 128K inputs
 
@@ -41,7 +61,7 @@ python3 dev/benchmarks/nano_station.py
 - Process up to 4,096 Qwen4 target rows per prefill chunk while preserving DFlash2’s 2,048-token window. Split capture work at draft boundaries.
 - Use a 16-SIMD-group Gated DeltaNet path on eligible single-lane, 48-core verification steps. Other shapes retain the existing path.
 - Optimise selected Q4_K expert and Q8_0 projection kernels for GGUF models. The Unbound comparison uses MLX affine weights, so it does not measure GGUF-specific gains.
-- The separate Muse v6 build reuses unpacked weights, shares projection work between Metal and Accelerate, and uses smaller threadgroups for BF16 attention.
+- The Muse v6 path reuses unpacked weights, shares projection work between Metal and Accelerate, and uses smaller threadgroups for BF16 attention.
 
 ### Build and branches
 

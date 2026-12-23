@@ -42,7 +42,7 @@ python3 -m unittest dev.tests.tools.test_nano_station
 
 The SHA-256 of the JSON array is `202cadf77ef42726a0e773a46f49423d7c6bc6a88edbb73dac8ec4cef7f6c431`.
 
-**Live runs require a separate Nano-compatible engine.** This branch provides the input and client. The measured Nano engine is outside this branch. Use a fresh, isolated instance with the model and settings above, `SPLASH_NANO_STREAM_EMBEDDINGS=1`, a server limit of `262144` tokens and the weights loaded. The timed input stays at 131,072 tokens.
+The original run used a dedicated Nano build. This review branch includes a [unified engine and new comparison](unified-m1.md) for all three models. Use a fresh, isolated instance with the model and settings above, `SPLASH_NANO_STREAM_EMBEDDINGS=1`, a server limit of `262144` tokens and the weights loaded. The timed input stays at 131,072 tokens.
 
 Set `BENCH_URL` to the server's HTTP origin with a numeric loopback address and explicit port. Set `BENCH_MODEL` to its served model name. Supply an optional credential through `SPLASH_BENCH_KEY`.
 
