@@ -12,7 +12,6 @@ import secrets
 import sys
 import time
 
-
 PROMPT_SIZE = 131072
 IDS_SHA256 = "202cadf77ef42726a0e773a46f49423d7c6bc6a88edbb73dac8ec4cef7f6c431"
 TEXT_SHA256 = "850010a632384e9819248fb0b81b49687c97009a7d2ff7e92712d4f068fe2f39"
@@ -191,7 +190,7 @@ def check_settings(state):
     require(not state["metrics"]["drafted_tokens"], "Disable speculative decoding")
 
 
-def run(url, model, ids):
+def run(url, model, ids, *, replay=False):
     transport = client()
     state = transport.call(url, "/status")
     check_settings(state)
@@ -207,8 +206,10 @@ def run(url, model, ids):
     payload = dict(model=model, prompt=ids, max_tokens=128, temperature=0,
                    ignore_eos=True, cache_salt=secrets.token_hex(16))
     diagnostics = {}
+    cold_state = None
 
     def validate_trial(final):
+        nonlocal cold_state
         check_settings(final)
         before, after = state["metrics"], final["metrics"]
         transport.require(
@@ -219,9 +220,47 @@ def run(url, model, ids):
         # Saving state for the next turn is independent of a cold prompt's cache miss.
         key = "replay_state_publication_failures"
         diagnostics[key] = final["cache"][key] - state["cache"][key]
+        cold_state = final
 
-    result = transport.measure(url, payload, False, validate_trial, model, speculative=False)
-    return result | diagnostics
+    label = "Mistral 5 Nano Unbound" if replay else model
+    cold = transport.measure(url, payload, False, validate_trial, label, speculative=False) | diagnostics
+    if not replay:
+        return cold
+
+    require = transport.require
+    kv_format = cold_state["kv"]["format"]
+    require(kv_format in ("fp8_e4m3", "bf16") and state["kv"]["format"] == kv_format,
+            "Unexpected Nano KV format")
+    key = "replay_state_publications"
+    cold[key] = cold_state["cache"][key] - state["cache"][key]
+    require(cold[key] > 0 and not cold["replay_state_publication_failures"],
+            "No usable replay state was published")
+
+    # Cache::extendMatch leaves the final input token for the first logit.
+    # With the page-aligned station prompt that means prefilling one page.
+    page = 32
+    expected = PROMPT_SIZE - page
+
+    def validate_replay(final):
+        check_settings(final)
+        require(final["kv"]["format"] == kv_format, "KV format changed during replay")
+
+        def delta(group, field):
+            return final[group][field] - cold_state[group][field]
+
+        require(delta("cache", "hits") == 1 and delta("cache", "kv_hit_tokens") == expected
+                and delta("cache", "reused_tokens") == expected, "Unexpected replay prefix")
+        require(delta("cache", "prompt_tokens") == PROMPT_SIZE
+                and delta("metrics", "prefill_input_tokens") == page
+                and delta("metrics", "decode_output_tokens") == payload["max_tokens"],
+                "Unexpected traffic during replay")
+
+    warm = transport.measure(url, payload, True, validate_replay, label, speculative=False)
+    require(warm["cached_tokens"] == expected, "Unexpected replay cache count")
+    warm["trial"] = "identical replay"
+    warm["prefill_tokens"] = warm["input_tokens"] - warm["cached_tokens"]
+    warm["output_matches_cold"] = warm["output_sha256"] == cold["output_sha256"]
+    return {"kv_format": kv_format, "cold": cold, "replay": warm}
 
 
 def main():
@@ -229,16 +268,22 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--text", action="store_true", help="write the synthetic prompt to stdout")
     mode.add_argument("--ids", action="store_true", help="write the exact JSON token array to stdout")
-    mode.add_argument("--run", metavar="ORIGIN", help="measure one request on a fresh local server")
+    mode.add_argument("--run", metavar="ORIGIN", help="measure a cold request on a fresh local server")
     parser.add_argument("--model", help="model name served by that instance")
+    parser.add_argument("--replay", action="store_true", help="also time an identical cached request")
     args = parser.parse_args()
+    if args.replay and not args.run:
+        parser.error("--replay requires --run")
     if bool(args.model) != bool(args.run):
         parser.error("Use --run and --model together")
     raw, ids, encoded = prompt()
     if args.text or args.ids:
         sys.stdout.buffer.write(raw if args.text else encoded)
     elif args.run:
-        print(json.dumps(run(args.run, args.model, ids)))
+        result = run(args.run, args.model, ids, replay=args.replay)
+        print(json.dumps(result), flush=True)
+        if args.replay and not result["replay"]["output_matches_cold"]:
+            raise ValueError("Replay output differs from cold output")
     else:
         print(f"128K verified  tokens={len(ids)}  ids_sha256={IDS_SHA256}  text_sha256={TEXT_SHA256}")
 
