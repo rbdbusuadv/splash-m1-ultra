@@ -6,7 +6,9 @@ A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/spla
 
 ### 128K context
 
-Each request processed **131,072 uncached input tokens** and generated **128 greedy tokens**. Wall time includes the request and response, excluding model load and warm-up. Compare builds within each model. The tokenisers fit different amounts of source text into the same token budget.
+**128K is the publication standard for this fork.** Each benchmark uses **131,072 uncached input tokens** and **128 greedy output tokens**. We use shorter prompts locally to screen patches. To qualify as an optimisation, a patch must show a repeatable gain at 128K with the same model and settings.
+
+Wall time includes the request and response, excluding model load and warm-up. Compare builds within each model. The tokenisers fit different amounts of source text into the same token budget.
 
 | Model | Build | Runs | Prefill tokens/s | Generation tokens/s | Wall time | Peak engine memory |
 |---|---|---:|---:|---:|---:|---:|
