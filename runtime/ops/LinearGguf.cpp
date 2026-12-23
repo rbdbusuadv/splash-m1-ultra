@@ -3,6 +3,9 @@
 // kernels/decode/linear_gguf_column.metal); KernelSelection.cpp picks the plans.
 #include "Linear.hpp"
 
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
+
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/Trellis.h"
@@ -31,6 +34,14 @@ static_assert(QUANT_TILE_ROWS % GGUF_TILE_COLUMNS == 0, "an int8 prefill column 
 // the MMA kernels' 64-row tiles divide the prefill tiles' storage.
 constexpr uint32_t kMmaPrefillRows = 64;
 constexpr uint32_t kMmaPrefillThreads = 128;
+
+// The eight-column Q8_0 variant has one split counter per simdgroup.
+// Scratch plans do not carry a format, so cover every matching shape.
+constexpr uint32_t kNarrowQ80Columns = 8;
+bool narrowQ80Shape(LinearWorkload w, LinearConfig config) {
+  return config.fp32Table && config.splits == 16 && !config.oneGateUpPass && w.rows == 8 &&
+         w.matrix.inputSize == 8192 && w.matrix.outputSize == 256;
+}
 static_assert(GGUF_PREFILL_ROWS % kMmaPrefillRows == 0);
 
 // A staged decode kernel of a format at `rows` rows: gguf_decode_<format>_m<rows>_<suffix>, in int8 activations
@@ -306,11 +317,11 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
                               : LinearScratchSize{};
   }
   // Register tile: the Table16 table and sums, and split, [lane][split][row]
-  // [column] partials and one counter per 64-column tile, which covers every
-  // lane.
+  // [column] partials and one counter per output tile covering every lane.
   if (config_.tile == LinearTile::GgufRegister) {
     const uint64_t rows = storageRows(), partitions = config_.oneGateUpPass ? 2 * config_.splits : config_.splits;
-    const uint64_t tileCols = config_.oneGateUpPass ? 32 : GGUF_TILE_COLUMNS;
+    const uint64_t tileCols = narrowQ80Shape(workload_, config_) ? kNarrowQ80Columns :
+                              config_.oneGateUpPass ? 32 : GGUF_TILE_COLUMNS;
     return {tableBytes(k, rows, table()), tableSumsBytes(table(), k, rows),
             partitions > 1 ? partitions * rows * n * sizeof(float) : 0,
             partitions > 1 ? uint64_t{n / tileCols} * sizeof(uint32_t) : 0};
@@ -637,6 +648,29 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     const GgufPrefillParams params{k, w.rows, n, s.columnOffset};
     const uint32_t colTiles = s.outputSize / GGUF_TILE_COLUMNS;
     if (splits > 1) {
+      // The four split sums and both packed operands occupy 44 MiB for
+      // 2048 rows. Keep the original path if the arena cannot hold them.
+      if (useMma && calibration_.cores == 48 && step_ == StepKind::Prefill && splits == 4 &&
+          k == 8192 && s.formatId == GGUF_FMT_Q80 && n == 256 && s.outputSize == n && !s.columnOffset &&
+          !p.planeInputs() && plan.destination() == FloatOutput::BFloat16 && epilogue == 'a' &&
+          w.rows >= 1024 && w.rows % kMmaPrefillRows == 0) {
+        const uint64_t sums = uint64_t{splits} * w.rows * n * sizeof(float);
+        const uint64_t expanded = uint64_t{k} * n * sizeof(uint16_t);
+        const uint64_t packed = uint64_t{k} * w.rows * sizeof(uint16_t);
+        if (partials.sizeBytes() >= sums + expanded + packed) {
+          const auto weights = partials.view(sums, expanded);
+          const auto inputs = partials.view(sums + expanded, packed);
+          const auto split = partials.view(0, sums);
+          graph.add("gguf_q80_split_inputs", {b.input, inputs}, {k / 32, w.rows / 32, 1},
+                    {kMmaPrefillThreads, 1, 1});
+          graph.add("gguf_q80_prepare", {s.plane0, s.meta, weights}, params, {k / 32, colTiles, 1},
+                    {GGUF_TILE_COLUMNS, 1, 1});
+          graph.add("gguf_q80_split_matrix", {inputs, weights, split}, {rowTiles, colTiles, splits},
+                    {kMmaPrefillThreads, 1, 1});
+          graph.add("gguf_q80_split_reduce", {split, b.output}, {1, w.rows / 2, 1}, {n / 4, 2, 1});
+          continue;
+        }
+      }
       bindings.insert(bindings.end(), {partials, counters, epilogueInput(b, w.epilogue)});
       graph.add(kernelInstance("gguf_prefill_mma_split_" + std::string(s.name()) + "_" + epilogue, plan.destination()),
                 std::move(bindings), GgufPrefillSplitParams{params, splits}, {rowTiles, colTiles, splits},
@@ -645,7 +679,79 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     }
     if (w.epilogue != LinearEpilogue::None) bindings.push_back(epilogueInput(b, w.epilogue));
     const metal::DispatchSize groups{rowTiles, colTiles, 1};
-    const std::string kernel = kernelInstance(prefillKernel(s.name(), epilogue, useMma), plan.destination());
+    // Glimmer's full prefill tiles on the 48-core M1 Ultra. Keep the regular
+    // paths for partial tiles, K splits, leading views and draft verification.
+    const bool fullQ4K = useMma && calibration_.cores == 48 && step_ == StepKind::Prefill &&
+                         s.formatId == GGUF_FMT_Q4K && !p.planeInputs() && w.rows % kMmaPrefillRows == 0 &&
+                         w.rows >= 512 && (k == 6656 || k == 19968 || k == 4096) &&
+                         plan.destination() == FloatOutput::BFloat16 && (epilogue == 'a' || epilogue == 'g');
+    // Original Qwen Q8_0 projections use the same half weight layout and
+    // accumulation order. Only the unpack kernel differs. No CPU split.
+    const bool fullQ80 = useMma && calibration_.cores == 48 && step_ == StepKind::Prefill &&
+                         s.formatId == GGUF_FMT_Q80 && !p.planeInputs() && w.rows % kMmaPrefillRows == 0 &&
+                         (((k == 2048 || k == 4096) && s.outputSize >= 1024 && s.outputSize <= 16384) ||
+                          (k == 256 && s.outputSize == 8192 && n == 8192) ||
+                          (k == 2048 && s.outputSize == 512 && n == 9216)) &&
+                         plan.destination() == FloatOutput::BFloat16 && epilogue == 'a';
+    // A full chunk reuses the expanded weights over all its row tiles.
+    // Reuse the split-K workspace only in this unsplit branch. The regular
+    // full-tile kernel still serves smaller segments and scratchless callers.
+    const uint64_t weightBytes = uint64_t{k} * s.outputSize * sizeof(uint16_t);
+    const uint64_t inputBytes = uint64_t{k} * w.rows * sizeof(float);
+    if ((fullQ4K || fullQ80) && w.rows >= 1024 && colTiles >= 4 && colTiles % 4 == 0 && s.outputSize <= 19968 &&
+        b.scratch.partials.sizeBytes() >= weightBytes + inputBytes) {
+      const auto runGpu = [&](uint32_t columns) {
+        const uint64_t bytes = uint64_t{k} * columns * sizeof(uint16_t);
+        const auto weights = b.scratch.partials.view(0, bytes);
+        const auto inputs = b.scratch.partials.view(bytes, inputBytes);
+        graph.add("gguf_q4k_activations", {b.input, inputs}, params, {k / 32, w.rows / 32, 1},
+                  {kMmaPrefillThreads, 1, 1});
+        graph.add(fullQ80 ? "gguf_q80_prepare" : "gguf_q4k_prepare", {s.plane0, s.meta, weights}, params,
+                  {k / 32, columns / GGUF_TILE_COLUMNS, 1}, {GGUF_TILE_COLUMNS, 1, 1});
+        std::vector<metal::MetalBuffer> packed{inputs, weights, b.output};
+        if (epilogue == 'g') packed.push_back(epilogueInput(b, w.epilogue));
+        graph.add(std::string("gguf_q4k_prepared_") + epilogue, std::move(packed), params,
+                  {rowTiles * 4, columns / 256, 1}, {kMmaPrefillThreads, 1, 1});
+      };
+      // The first segment of the attention projection holds the gated
+      // queries. Preserve the stride of the full QKV output, and leave
+      // the two 256-column K and V segments to Metal.
+      const bool eligible = n == 8704 ? s.outputSize == 8192 : s.outputSize == n;
+      const uint32_t side = fullQ4K && eligible && !s.columnOffset ? museCpuColumns(k, n, w.rows) : 0;
+      const uint32_t columns = s.outputSize - side;
+      const uint64_t sideBegin = uint64_t{k} * columns * sizeof(uint16_t) + inputBytes;
+      const uint64_t matrixBytes = uint64_t{k} * side * sizeof(float);
+      const uint64_t resultBytes = uint64_t{w.rows} * side * sizeof(float);
+      const auto &scratch = b.scratch.partials;
+      if (side && scratch.storage() == metal::BufferStorage::Shared &&
+          scratch.sizeBytes() >= sideBegin + inputBytes + matrixBytes + resultBytes) {
+        const auto x = scratch.view(sideBegin, inputBytes);
+        const auto a = scratch.view(sideBegin + inputBytes, matrixBytes);
+        const auto y = scratch.view(sideBegin + inputBytes + matrixBytes, resultBytes);
+        // A Q4_K block uses 16 payload bytes per 32 inputs and
+        // 16 metadata bytes per 256 inputs for each output column.
+        const auto offset = uint64_t{k} * columns;
+        const auto tail = s.plane0.view(offset / 2, uint64_t{k} * side / 2);
+        const auto meta = s.meta.view(offset / 16, uint64_t{k} * side / 16);
+        graph.add("muse_cpu_input", {b.input, x}, params, {k / 256, w.rows, 1}, {32, 1, 1});
+        graph.add("muse_cpu_weights", {tail, meta, a}, params, {k / 32, side / 64, 1}, {64, 1, 1});
+        graph.host([x, a, y, rows = w.rows, k, side] {
+          cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, rows, side, k, 1.0f,
+                      static_cast<const float *>(x.contents()), k, static_cast<const float *>(a.contents()), k,
+                      0.0f, static_cast<float *>(y.contents()), side);
+        }, {}, metal::HostStepGpu::Idle, {}, [&] { runGpu(columns); }, {y});
+        // Finish on the GPU to keep the same bfloat rounding and gated SiLU.
+        const auto aux = epilogue == 'g' ? epilogueInput(b, w.epilogue) : b.input;
+        graph.add("muse_cpu_output", {y, b.output, aux},
+                  GgufPrefillParams{side, uint32_t(epilogue == 'g'), n, columns},
+                  {side / 128, w.rows, 1}, {128, 1, 1});
+      } else {
+        runGpu(s.outputSize);
+      }
+      continue;
+    }
+    const std::string kernel = fullQ4K ? std::string("gguf_prefill_mma_q4k_full_") + epilogue
+                                      : kernelInstance(prefillKernel(s.name(), epilogue, useMma), plan.destination());
     const uint32_t threads = useMma ? kMmaPrefillThreads : GGUF_PREFILL_THREADS;
     if (p.planeInputs()) {
       graph.add(leadingInputsInstance(kernel), std::move(bindings),
@@ -720,6 +826,17 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   const std::string suffix = "_l" + std::to_string(lanes);
   const std::string prefix = mma() ? "gguf_decode_sgf_" : "gguf_decode_sg_";
   const auto [partials, counters] = splitScratch(b, config.splits);
+  if (calibration_.cores == 48 && narrowQ80Shape(w, config) && plan.destination() == FloatOutput::BFloat16 &&
+      w.epilogue == LinearEpilogue::None && !gate && segments.size() == 1 &&
+      segments.front().formatId == GGUF_FMT_Q80 && segments.front().columnOffset == 0 &&
+      segments.front().outputSize == n) {
+    const auto &s = segments.front();
+    graph.add("gguf_decode_sgf_q80_l1_a_narrow",
+              {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, b.output, partials, counters, b.output},
+              GgufDecodeParams{k, config.splits, n, 0, 0},
+              {n / kNarrowQ80Columns, config.splits, 1}, {32, 1, 1});
+    return;
+  }
   if (config.oneGateUpPass) {
     const std::vector<QuantizedSegment> &gates = gate->blocks().segments;
     if (!mma() || segments.size() != 1 || gates.size() != 1 ||

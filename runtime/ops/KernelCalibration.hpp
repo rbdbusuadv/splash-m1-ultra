@@ -925,7 +925,8 @@ inline constexpr DraftKernelCalibration kApple10Draft{.topThreadgroupsPerFourCor
 // whose 32 threadgroups share 20 cores. Apple9 keeps eight, unmeasured.
 inline constexpr GdnKernelCalibration kApple10Gdn{.ownCoreSimdgroups = 16};
 inline constexpr GdnKernelCalibration kApple9Gdn{.ownCoreSimdgroups = 8};
-// Apple7/8 have no table kernel of sixteen (gdn.metal's Table16F).
+// Apple7/8 use eight by default. Only Qwen4's narrow Table16F vh32_f32
+// path can select sixteen on a 48-core M1 Ultra.
 inline constexpr GdnKernelCalibration kApple7Gdn{.ownCoreSimdgroups = 8};
 
 // ---- Hyper-connection mix norm ------------------------------------------------

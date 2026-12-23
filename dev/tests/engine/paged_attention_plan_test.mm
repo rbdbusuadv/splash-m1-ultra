@@ -105,6 +105,31 @@ ops::AttentionPlan planOf(kv::ChunkedPrefillParams sequence, uint32_t queryHeads
 
 constexpr kv::Layout kMuseFp8{52, 2, 128, kv::Format::Fp8Full, 0, false, 2047, 0x7777777777777ULL};
 
+void checkMusePrefillGroups() {
+  constexpr kv::Layout layout{52, 2, 128, kv::Format::BFloat16};
+  const auto workspace = ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, 32, layout);
+  for (const uint32_t window : {0u, 2047u}) {
+    for (const uint32_t history : {0u, 14336u, 129024u, 260096u}) {
+      const auto make = [&](uint32_t cores, uint32_t rows, uint64_t work) {
+        const std::array sequences{sequenceOf(history, rows)};
+        return ops::PagedAttention::plan(sequences, 32, layout, kApple10Row, kBf16, workspace,
+            {.rotated = window != 0, .windowTokens = window}, ops::AttentionTile::Register, cores, work);
+      };
+      constexpr auto work = ops::kApple7PrefillAttentionPieceWork;
+      const auto small = make(48, 2048, work);
+      const auto prior = make(48, 2048, 0);
+      require(small.splitPipeline() == prior.splitPipeline() + "_small" &&
+                  small.reducePipeline() == prior.reducePipeline() &&
+                  small.splitThreads().x == 64 && small.splitGroups(small.dispatches()[0]).x == 16 &&
+                  prior.splitThreads().x == 256 && prior.splitGroups(prior.dispatches()[0]).x == 4,
+              "Muse BF16 prefill register groups");
+      for (const auto &fallback : {make(32, 2048, work), make(48, 1024, work), make(48, 8, 0)})
+        require(fallback.splitPipeline() == prior.splitPipeline() && fallback.splitThreads().x == 256,
+                "unexpected small-group selection");
+    }
+  }
+}
+
 void checkMuseFp8Plans() {
   constexpr kv::Layout layout = kMuseFp8;
   for (const uint32_t rows : {8u, 16u, 1024u}) {
@@ -2788,6 +2813,7 @@ int main(int argc, char **argv) {
         checkPieces(geometry.queryHeads, geometry.layout(format));
       }
     checkWindowPieces();
+    checkMusePrefillGroups();
     checkMuseFp8Plans();
     checkDecodeLaw();
     if (argc == 1) {

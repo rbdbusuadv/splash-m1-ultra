@@ -771,200 +771,243 @@ __attribute__((always_inline)) inline void sparse_tile(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // This lane's four score tokens page_token(fm, s): which rows attend
-    // each, its key rows, and for INT8 its scales. BF16 finds which rows
-    // attend after QK instead, so that the work does not delay its key loads
-    // from the cache (INT8 verify was 2..3% faster so while it read the cache;
-    // with its keys in the stage, before QK is 2.5..4.8% faster on an M1 Pro
-    // at G8). G12's INT8 finds them after QK too, as its scales, so that
-    // they are not live across it (384 threads a threadgroup): prefill 2.8%
-    // and verify 2.0% faster so.
-    bool2 allowed[4];
-    device const Stored *key_rows[4];
-    float key_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    float value_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-#pragma unroll
-    for (uint s = 0; s < 4; ++s) {
-      const uint token = page_token(fm, s), slot_index = token / BlockTokens;
-      uint entry;
-      if constexpr (Records)
-        entry = reinterpret_cast<threadgroup const uint *>(sparse_records(scratch))[4 * slot_index + 3];
-      else
-        entry = scratch.entries[slot_index];
-      const bool valid = entry != SplashSparseNoEntry;
-      const uint position = (entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS) * BlockTokens + token % BlockTokens;
-      if constexpr (Packed || (StagedKeys && G <= 8))
-        allowed[s] = bool2(valid && ((entry >> tile_row.x) & 1u) && position < causal_end.x &&
-                               (position < anchor.x || ((ancestors.x >> min(position - anchor.x, 31u)) & 1u)),
-                           valid && ((entry >> tile_row.y) & 1u) && position < causal_end.y &&
-                               (position < anchor.y || ((ancestors.y >> min(position - anchor.y, 31u)) & 1u)));
-      key_rows[s] = nullptr;
-      if constexpr (StagedKeys) {
-        // Scales through the stage too: every simdgroup reads the same 32
-        // tokens' scales. G12 reads them after QK (below).
-        if constexpr (G <= 8) {
-          threadgroup const float *scales =
-              reinterpret_cast<threadgroup const float *>(scratch.values + SparseScratch<CacheElement>::kInt8Scales);
-          key_scale[s] = scales[token];
-          value_scale[s] = scales[32 + token];
-        }
-      } else if constexpr (SlotRows) {
-        // BF16 reads its keys from the cache, here from its slot's first key
-        // row, 0 past the list's end.
-        const ulong slot_row = scratch.pages[slot_index];
-        if (slot_row)
-          key_rows[s] = reinterpret_cast<device const Stored *>(slot_row) + token % BlockTokens * D;
-      } else if constexpr (SharedRows) {
-        // Below.
-      } else if (valid) {
-        // NVFP4 never reads key_rows, but dropping this changes its generated
-        // code.
-        const SplashKvPageTensors<CacheElement> tensors = addressing.page(scratch.pages[slot_index]);
-        const uint page_token_index = scratch.places[slot_index] * BlockTokens + token % BlockTokens;
-        key_rows[s] = tensors.keys + ulong(page_token_index) * (Bytes::TokenData / sizeof(Stored));
-        if constexpr (Quantized) {
-          key_scale[s] = tensors.key_scales[page_token_index];
-          value_scale[s] = tensors.value_scales[page_token_index];
-        }
-      }
-    }
-    if constexpr (SharedRows) {
-      // G8's BF16 reads its keys from the cache too, from key_rows[0] and
-      // [2], tokens of two slots. Lanes that differ in bit 0 have the same fm
-      // (lane_map) and so the same two: each decodes one slot's page and
-      // takes the other's row, null past the list's end, from its neighbour.
-      const uint own = lane & 1, token = page_token(fm, 2 * own);
-      const uint4 record = sparse_records(scratch)[token / BlockTokens];
-      ulong key_row = 0;
-      if (record.w != SplashSparseNoEntry)
-        key_row = reinterpret_cast<ulong>(addressing.page(as_type<ulong>(record.xy)).keys +
-                                          ulong(record.z * BlockTokens + token % BlockTokens) * D);
-      const uint2 mine = as_type<uint2>(key_row), other = simd_shuffle_xor(mine, 1);
-      key_rows[0] = reinterpret_cast<device const Stored *>(as_type<ulong>(own ? other : mine));
-      key_rows[2] = reinterpret_cast<device const Stored *>(as_type<ulong>(own ? mine : other));
+    // G8 maps a whole SIMD group to one query row. A step is eight
+    // blocks from the tile's union list. Only skip arithmetic if none of
+    // these entries can contribute to that row. Padded slots have all
+    // bits set and must be excluded before testing the row bit.
+    // All threads still gather values and reach both barriers, even when
+    // this group's softmax state and PV output stay unchanged.
+    constexpr bool PairMask = G == 8 && SharedRows;
+    bool live = true, selected = false;
+    uint4 key_record;
+    if constexpr (PairMask) {
+      // Across a SIMD group, page_token(fm, 2 * (lane & 1)) visits
+      // every slot. Reuse the key-address record for the whole-step vote.
+      static_assert(kSparseSgfBlocks == 8 && BlockTokens == 4, "eight four-token slots");
+      key_record = sparse_records(scratch)[page_token(fm, 2 * (lane & 1)) / BlockTokens];
+      selected = key_record.w != SplashSparseNoEntry && (key_record.w & (1u << tile_row.x)) != 0;
+      live = simd_any(selected);
     }
 
-    float2 scores[4];
-#pragma unroll
-    for (uint s = 0; s < 4; ++s)
-      scores[s] = float2(0.0f);
-#pragma unroll
-    for (uint b = 0; b < 4; ++b) {
-      uint qa[4], qb[4];
-      // Steps t = 2k, 2k + 1 take adjacent dimensions of a row, the first
-      // even: one word load for both (NVFP4 3..5% faster on an M1 Pro). The
-      // tile's queries are 4-byte aligned, as every BF16 row of 256 is.
-#pragma unroll
-      for (uint k = 0; k < 4; ++k) {
-        const uint d = 64 * b + block_dimension(fm, 2 * k);
-        qa[k] = *reinterpret_cast<device const uint *>(q0 + d);
-        qb[k] = *reinterpret_cast<device const uint *>(q1 + d);
-      }
-#pragma unroll
-      for (uint s = 0; s < 4; ++s) {
-        conditional_t<Packed || HalfStage, SparseNvfp4KeyRun, KeyRun<Staged>> run{};
-        const uint first = 64 * b + 8 * fn;
-        if constexpr (Packed) {
-          // The stage holds zeros for a slot past the list's end, as the run
-          // does when it reads no key.
-          const uint block = first / Format::ScaleBlock;
-          threadgroup const uint4 *stage = reinterpret_cast<threadgroup const uint4 *>(scratch.values) +
-                                           (page_token(fm, s) * kSparseKeyStride + block * Format::ScaleBlock) / 8;
-          run.low = stage[0];
-          run.high = stage[1];
-        } else if constexpr (HalfStage) {
-          threadgroup const uint4 *stage = reinterpret_cast<threadgroup const uint4 *>(scratch.values) +
-                                           (sparse_int8_key_row(page_token(fm, s)) * kSparseKeyStride + first) / 8;
-          run.low = stage[0];
-          run.high = stage[1];
-        } else if constexpr (StagedKeys) {
-          // Zeros for a slot past the list's end, as above.
-          run.words = *reinterpret_cast<threadgroup const uint4 *>(
-              scratch.values + SparseScratch<CacheElement>::kInt8Keys + page_token(fm, s) * kSparseInt8KeyStride + first);
-        } else if (key_rows[s & ~1u]) {
-          // Tokens page_token(fm, s) of s = 2h, 2h + 1 are adjacent tokens
-          // of one slot, so one pointer serves both: two fewer 64-bit
-          // pointers live across QK.
-          run.load(key_rows[s & ~1u] + (s & 1) * (Bytes::TokenData / sizeof(Stored)) + first);
-        }
-#pragma unroll
-        for (uint t = 0; t < 8; ++t)
-          mma(scores[s], run.step(t), bfloat_halves(qa[t >> 1], qb[t >> 1], t & 1));
-      }
-    }
-
-    // Issued here so that the softmax runs while they load.
+    float2 weights[4];
     uint4 value_chunks[2];
-    if constexpr (HalfStage)
-      sparse_load_int8_values(scratch, thread_index, value_chunks);
-    if constexpr (StagedKeys && G > 8) {
-      // At G12 (384 threads) INT8 reads its scales after QK, so that the
-      // eight floats are not live across it: on an M1 Pro, prefill 3.3% and
-      // verify 1.9% faster; G8 gains nothing so.
-      threadgroup const float *scales =
-          reinterpret_cast<threadgroup const float *>(scratch.values + SparseScratch<CacheElement>::kInt8Scales);
+    if (live) {
+      // This lane's four score tokens page_token(fm, s): which rows attend
+      // each, its key rows, and for INT8 its scales. BF16 finds which rows
+      // attend after QK instead, so that the work does not delay its key loads
+      // from the cache (INT8 verify was 2..3% faster so while it read the cache;
+      // with its keys in the stage, before QK is 2.5..4.8% faster on an M1 Pro
+      // at G8). G12's INT8 finds them after QK too, as its scales, so that
+      // they are not live across it (384 threads a threadgroup): prefill 2.8%
+      // and verify 2.0% faster so.
+      bool2 allowed[4];
+      device const Stored *key_rows[4];
+      float key_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+      float value_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 #pragma unroll
       for (uint s = 0; s < 4; ++s) {
-        key_scale[s] = scales[page_token(fm, s)];
-        value_scale[s] = scales[32 + page_token(fm, s)];
-      }
-    }
-    if constexpr (!Packed && !(StagedKeys && G <= 8)) {
-#pragma unroll
-      for (uint s = 0; s < 4; ++s) {
-        const uint token = page_token(fm, s);
+        const uint token = page_token(fm, s), slot_index = token / BlockTokens;
         uint entry;
         if constexpr (Records)
-          entry = reinterpret_cast<threadgroup const uint *>(sparse_records(scratch))[4 * (token / BlockTokens) + 3];
+          entry = reinterpret_cast<threadgroup const uint *>(sparse_records(scratch))[4 * slot_index + 3];
         else
-          entry = scratch.entries[token / BlockTokens];
+          entry = scratch.entries[slot_index];
         const bool valid = entry != SplashSparseNoEntry;
         const uint position = (entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS) * BlockTokens + token % BlockTokens;
-        allowed[s] = bool2(valid && ((entry >> tile_row.x) & 1u) && position < causal_end.x &&
-                               (position < anchor.x || ((ancestors.x >> min(position - anchor.x, 31u)) & 1u)),
-                           valid && ((entry >> tile_row.y) & 1u) && position < causal_end.y &&
-                               (position < anchor.y || ((ancestors.y >> min(position - anchor.y, 31u)) & 1u)));
+        if constexpr (Packed || (StagedKeys && G <= 8))
+          allowed[s] = bool2(valid && ((entry >> tile_row.x) & 1u) && position < causal_end.x &&
+                                 (position < anchor.x || ((ancestors.x >> min(position - anchor.x, 31u)) & 1u)),
+                             valid && ((entry >> tile_row.y) & 1u) && position < causal_end.y &&
+                                 (position < anchor.y || ((ancestors.y >> min(position - anchor.y, 31u)) & 1u)));
+        key_rows[s] = nullptr;
+        if constexpr (StagedKeys) {
+          // Scales through the stage too: every simdgroup reads the same 32
+          // tokens' scales. G12 reads them after QK (below).
+          if constexpr (G <= 8) {
+            threadgroup const float *scales =
+                reinterpret_cast<threadgroup const float *>(scratch.values + SparseScratch<CacheElement>::kInt8Scales);
+            key_scale[s] = scales[token];
+            value_scale[s] = scales[32 + token];
+          }
+        } else if constexpr (SlotRows) {
+          // BF16 reads its keys from the cache, here from its slot's first key
+          // row, 0 past the list's end.
+          const ulong slot_row = scratch.pages[slot_index];
+          if (slot_row)
+            key_rows[s] = reinterpret_cast<device const Stored *>(slot_row) + token % BlockTokens * D;
+        } else if constexpr (SharedRows) {
+          // Below.
+        } else if (valid) {
+          // NVFP4 never reads key_rows, but dropping this changes its generated
+          // code.
+          const SplashKvPageTensors<CacheElement> tensors = addressing.page(scratch.pages[slot_index]);
+          const uint page_token_index = scratch.places[slot_index] * BlockTokens + token % BlockTokens;
+          key_rows[s] = tensors.keys + ulong(page_token_index) * (Bytes::TokenData / sizeof(Stored));
+          if constexpr (Quantized) {
+            key_scale[s] = tensors.key_scales[page_token_index];
+            value_scale[s] = tensors.value_scales[page_token_index];
+          }
+        }
       }
-    }
-    float2 local_max(-INFINITY);
+      if constexpr (SharedRows) {
+        // G8's BF16 reads its keys from the cache too, from key_rows[0] and
+        // [2], tokens of two slots. Lanes that differ in bit 0 have the same fm
+        // (lane_map) and so the same two: each decodes one slot's page and
+        // takes the other's row, null past the list's end, from its neighbour.
+        const uint own = lane & 1, token = page_token(fm, 2 * own);
+        uint4 record;
+        if constexpr (PairMask) record = key_record;
+        else record = sparse_records(scratch)[token / BlockTokens];
+        ulong key_row = 0;
+        // With all eight heads on one query row, an unselected block is
+        // masked in every column of its QK fragment. Leave its key null.
+        if (PairMask ? selected : record.w != SplashSparseNoEntry)
+          key_row = reinterpret_cast<ulong>(addressing.page(as_type<ulong>(record.xy)).keys +
+                                            ulong(record.z * BlockTokens + token % BlockTokens) * D);
+        const uint2 mine = as_type<uint2>(key_row), other = simd_shuffle_xor(mine, 1);
+        key_rows[0] = reinterpret_cast<device const Stored *>(as_type<ulong>(own ? other : mine));
+        key_rows[2] = reinterpret_cast<device const Stored *>(as_type<ulong>(own ? mine : other));
+      }
+
+      float2 scores[4];
 #pragma unroll
-    for (uint s = 0; s < 4; ++s) {
-      float2 score = scores[s];
-      if constexpr (Quantized)
-        score *= key_scale[s];
-      score *= 0.0625f;
-      scores[s] = float2(allowed[s].x ? score.x : -INFINITY, allowed[s].y ? score.y : -INFINITY);
-      local_max = max(local_max, scores[s]);
-    }
-    local_max = max(local_max, simd_shuffle_xor(local_max, 2));
-    local_max = max(local_max, simd_shuffle_xor(local_max, 4));
-    local_max = max(local_max, simd_shuffle_xor(local_max, 16));
-    const float2 next_max = max(row_max, local_max);
-    float2 probability[4];
-    float2 local_sum(0.0f);
+      for (uint s = 0; s < 4; ++s)
+        scores[s] = float2(0.0f);
 #pragma unroll
-    for (uint s = 0; s < 4; ++s) {
-      probability[s] = float2(allowed[s].x ? fast::exp(scores[s].x - next_max.x) : 0.0f,
-                              allowed[s].y ? fast::exp(scores[s].y - next_max.y) : 0.0f);
-      local_sum += probability[s];
-    }
-    local_sum += simd_shuffle_xor(local_sum, 2);
-    local_sum += simd_shuffle_xor(local_sum, 4);
-    local_sum += simd_shuffle_xor(local_sum, 16);
-    const float2 scale(next_max.x == -INFINITY || next_max.x == row_max.x ? 1.0f : fast::exp(row_max.x - next_max.x),
-                       next_max.y == -INFINITY || next_max.y == row_max.y ? 1.0f : fast::exp(row_max.y - next_max.y));
-    row_sum = row_sum * scale + local_sum;
-    row_max = next_max;
-    if (simd_any(scale.x != 1.0f || scale.y != 1.0f)) {
+      for (uint b = 0; b < 4; ++b) {
+        uint qa[4], qb[4];
+        // Steps t = 2k, 2k + 1 take adjacent dimensions of a row, the first
+        // even: one word load for both (NVFP4 3..5% faster on an M1 Pro). The
+        // tile's queries are 4-byte aligned, as every BF16 row of 256 is.
 #pragma unroll
-      for (uint d = 0; d < 32; ++d)
-        output[d] *= scale;
-    }
-    float2 weights[4];
+        for (uint k = 0; k < 4; ++k) {
+          const uint d = 64 * b + block_dimension(fm, 2 * k);
+          qa[k] = *reinterpret_cast<device const uint *>(q0 + d);
+          qb[k] = *reinterpret_cast<device const uint *>(q1 + d);
+        }
 #pragma unroll
-    for (uint s = 0; s < 4; ++s)
-      weights[s] = float2(allowed[s].x ? float(bfloat(probability[s].x * value_scale[s])) : 0.0f,
-                          allowed[s].y ? float(bfloat(probability[s].y * value_scale[s])) : 0.0f);
+        for (uint s = 0; s < 4; ++s) {
+          conditional_t<Packed || HalfStage, SparseNvfp4KeyRun, KeyRun<Staged>> run{};
+          const uint first = 64 * b + 8 * fn;
+          if constexpr (Packed) {
+            // The stage holds zeros for a slot past the list's end, as the run
+            // does when it reads no key.
+            const uint block = first / Format::ScaleBlock;
+            threadgroup const uint4 *stage = reinterpret_cast<threadgroup const uint4 *>(scratch.values) +
+                                             (page_token(fm, s) * kSparseKeyStride + block * Format::ScaleBlock) / 8;
+            run.low = stage[0];
+            run.high = stage[1];
+          } else if constexpr (HalfStage) {
+            threadgroup const uint4 *stage = reinterpret_cast<threadgroup const uint4 *>(scratch.values) +
+                                             (sparse_int8_key_row(page_token(fm, s)) * kSparseKeyStride + first) / 8;
+            run.low = stage[0];
+            run.high = stage[1];
+          } else if constexpr (StagedKeys) {
+            // Zeros for a slot past the list's end, as above.
+            run.words = *reinterpret_cast<threadgroup const uint4 *>(
+                scratch.values + SparseScratch<CacheElement>::kInt8Keys + page_token(fm, s) * kSparseInt8KeyStride + first);
+          } else if (key_rows[s & ~1u]) {
+            // Tokens page_token(fm, s) of s = 2h, 2h + 1 are adjacent tokens
+            // of one slot, so one pointer serves both: two fewer 64-bit
+            // pointers live across QK.
+            run.load(key_rows[s & ~1u] + (s & 1) * (Bytes::TokenData / sizeof(Stored)) + first);
+          }
+#pragma unroll
+          for (uint t = 0; t < 8; ++t)
+            mma(scores[s], run.step(t), bfloat_halves(qa[t >> 1], qb[t >> 1], t & 1));
+        }
+      }
+
+      // Issued here so that the softmax runs while they load.
+      if constexpr (HalfStage)
+        sparse_load_int8_values(scratch, thread_index, value_chunks);
+      if constexpr (StagedKeys && G > 8) {
+        // At G12 (384 threads) INT8 reads its scales after QK, so that the
+        // eight floats are not live across it: on an M1 Pro, prefill 3.3% and
+        // verify 1.9% faster; G8 gains nothing so.
+        threadgroup const float *scales =
+            reinterpret_cast<threadgroup const float *>(scratch.values + SparseScratch<CacheElement>::kInt8Scales);
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+          key_scale[s] = scales[page_token(fm, s)];
+          value_scale[s] = scales[32 + page_token(fm, s)];
+        }
+      }
+      if constexpr (PairMask) {
+        // The adjacent lane has the same fm and the other slot. Each lane
+        // checks two consecutive tokens once, then shares the two bits.
+        // Only pairs reaching a causal or tree boundary need path checks.
+        const uint own = lane & 1, token = page_token(fm, 2 * own);
+        const uint start = (key_record.w >> SPLASH_ATTENTION_BLOCK_ROW_BITS) * BlockTokens + token % BlockTokens;
+        uint bits = selected ? 3u : 0u;
+        if (selected && start + 1 >= min(causal_end.x, anchor.x)) {
+#pragma unroll
+          for (uint j = 0; j < 2; ++j) {
+            const uint pos = start + j;
+            if (pos >= causal_end.x || (pos >= anchor.x && !((ancestors.x >> min(pos - anchor.x, 31u)) & 1u)))
+              bits &= ~(1u << j);
+          }
+        }
+        const uint other = simd_shuffle_xor(bits, 1);
+        const uint mask = own ? (bits << 2) | other : (other << 2) | bits;
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) allowed[s] = bool2((mask >> s) & 1u);
+      } else if constexpr (!Packed && !(StagedKeys && G <= 8)) {
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+          const uint token = page_token(fm, s);
+          uint entry;
+          if constexpr (Records)
+            entry = reinterpret_cast<threadgroup const uint *>(sparse_records(scratch))[4 * (token / BlockTokens) + 3];
+          else
+            entry = scratch.entries[token / BlockTokens];
+          const bool valid = entry != SplashSparseNoEntry;
+          const uint position = (entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS) * BlockTokens + token % BlockTokens;
+          allowed[s] = bool2(valid && ((entry >> tile_row.x) & 1u) && position < causal_end.x &&
+                                 (position < anchor.x || ((ancestors.x >> min(position - anchor.x, 31u)) & 1u)),
+                             valid && ((entry >> tile_row.y) & 1u) && position < causal_end.y &&
+                                 (position < anchor.y || ((ancestors.y >> min(position - anchor.y, 31u)) & 1u)));
+        }
+      }
+      float2 local_max(-INFINITY);
+#pragma unroll
+      for (uint s = 0; s < 4; ++s) {
+        float2 score = scores[s];
+        if constexpr (Quantized)
+          score *= key_scale[s];
+        score *= 0.0625f;
+        scores[s] = float2(allowed[s].x ? score.x : -INFINITY, allowed[s].y ? score.y : -INFINITY);
+        local_max = max(local_max, scores[s]);
+      }
+      local_max = max(local_max, simd_shuffle_xor(local_max, 2));
+      local_max = max(local_max, simd_shuffle_xor(local_max, 4));
+      local_max = max(local_max, simd_shuffle_xor(local_max, 16));
+      const float2 next_max = max(row_max, local_max);
+      float2 probability[4];
+      float2 local_sum(0.0f);
+#pragma unroll
+      for (uint s = 0; s < 4; ++s) {
+        probability[s] = float2(allowed[s].x ? fast::exp(scores[s].x - next_max.x) : 0.0f,
+                                allowed[s].y ? fast::exp(scores[s].y - next_max.y) : 0.0f);
+        local_sum += probability[s];
+      }
+      local_sum += simd_shuffle_xor(local_sum, 2);
+      local_sum += simd_shuffle_xor(local_sum, 4);
+      local_sum += simd_shuffle_xor(local_sum, 16);
+      const float2 scale(next_max.x == -INFINITY || next_max.x == row_max.x ? 1.0f : fast::exp(row_max.x - next_max.x),
+                         next_max.y == -INFINITY || next_max.y == row_max.y ? 1.0f : fast::exp(row_max.y - next_max.y));
+      row_sum = row_sum * scale + local_sum;
+      row_max = next_max;
+      if (simd_any(scale.x != 1.0f || scale.y != 1.0f)) {
+#pragma unroll
+        for (uint d = 0; d < 32; ++d)
+          output[d] *= scale;
+      }
+#pragma unroll
+      for (uint s = 0; s < 4; ++s)
+        weights[s] = float2(allowed[s].x ? float(bfloat(probability[s].x * value_scale[s])) : 0.0f,
+                            allowed[s].y ? float(bfloat(probability[s].y * value_scale[s])) : 0.0f);
+    }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if constexpr (Packed) {
@@ -978,59 +1021,61 @@ __attribute__((always_inline)) inline void sparse_tile(
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     constexpr bool StepWords = sparse_bf16_step_words<CacheElement, 32 * G>();
-    if constexpr (HalfStage || StepWords) {
-      // G8's INT8 and BF16 take two dimensions at a time, so that consecutive
-      // MMAs accumulate into different outputs instead of a chain of four into
-      // one: on an M1 Pro, INT8 prefill 18% faster so. NVFP4's prefill gained
-      // 11% so but its verify lost 6%, so it keeps one at a time. One uint2
-      // holds both runs' next step (sparse_half_value_word), so that a lane
-      // holds two words of them at a time.
+    if (live) {
+      if constexpr (HalfStage || StepWords) {
+        // G8's INT8 and BF16 take two dimensions at a time, so that consecutive
+        // MMAs accumulate into different outputs instead of a chain of four into
+        // one: on an M1 Pro, INT8 prefill 18% faster so. NVFP4's prefill gained
+        // 11% so but its verify lost 6%, so it keeps one at a time. One uint2
+        // holds both runs' next step (sparse_half_value_word), so that a lane
+        // holds two words of them at a time.
 #pragma unroll
-      for (uint d = 0; d < 32; d += 2) {
-        threadgroup const uint2 *planes = reinterpret_cast<threadgroup const uint2 *>(scratch.values) +
-                                          sparse_half_value_word(8 * d + fm, 4 * fn) / 2;
+        for (uint d = 0; d < 32; d += 2) {
+          threadgroup const uint2 *planes = reinterpret_cast<threadgroup const uint2 *>(scratch.values) +
+                                            sparse_half_value_word(8 * d + fm, 4 * fn) / 2;
 #pragma unroll
-        for (uint s = 0; s < 4; ++s) {
-          const uint2 words = planes[s * (kSparseHalfValuePlane / 2)];
-          if constexpr (StepWords) {
-            mma(output[d], bfloat_pair(words.x), weights[s]);
-            mma(output[d + 1], bfloat_pair(words.y), weights[s]);
-          } else {
-            mma(output[d], as_type<half2>(words.x), weights[s]);
-            mma(output[d + 1], as_type<half2>(words.y), weights[s]);
+          for (uint s = 0; s < 4; ++s) {
+            const uint2 words = planes[s * (kSparseHalfValuePlane / 2)];
+            if constexpr (StepWords) {
+              mma(output[d], bfloat_pair(words.x), weights[s]);
+              mma(output[d + 1], bfloat_pair(words.y), weights[s]);
+            } else {
+              mma(output[d], as_type<half2>(words.x), weights[s]);
+              mma(output[d + 1], as_type<half2>(words.y), weights[s]);
+            }
           }
         }
-      }
-    } else if constexpr (is_same<CacheElement, int8_t>::value) {
-      // G12's INT8 (384 threads a threadgroup) takes two dimensions at a time
-      // too, from one uint2 of both runs' two steps at a time
-      // (sparse_value_index), so that a lane holds no more of the runs than
-      // one dimension's (both whole runs at once lost 10% prefill and 20%
-      // verify): each run's steps as ValueRun<int8_t>'s, in the same order.
+      } else if constexpr (is_same<CacheElement, int8_t>::value) {
+        // G12's INT8 (384 threads a threadgroup) takes two dimensions at a time
+        // too, from one uint2 of both runs' two steps at a time
+        // (sparse_value_index), so that a lane holds no more of the runs than
+        // one dimension's (both whole runs at once lost 10% prefill and 20%
+        // verify): each run's steps as ValueRun<int8_t>'s, in the same order.
 #pragma unroll
-      for (uint d = 0; d < 32; d += 2) {
-        threadgroup const uint2 *planes = reinterpret_cast<threadgroup const uint2 *>(
-            scratch.values + sparse_value_index<Staged>(8 * d + fm, 4 * fn));
-        const uint2 early = planes[0];
-        mma(output[d], int8_pair(early.x), weights[0]);
-        mma(output[d + 1], int8_pair(early.y), weights[0]);
-        mma(output[d], int8_pair(early.x >> 8), weights[1]);
-        mma(output[d + 1], int8_pair(early.y >> 8), weights[1]);
-        const uint2 late = planes[4096 / sizeof(uint2)];
-        mma(output[d], int8_pair(late.x), weights[2]);
-        mma(output[d + 1], int8_pair(late.y), weights[2]);
-        mma(output[d], int8_pair(late.x >> 8), weights[3]);
-        mma(output[d + 1], int8_pair(late.y >> 8), weights[3]);
-      }
-    } else {
+        for (uint d = 0; d < 32; d += 2) {
+          threadgroup const uint2 *planes = reinterpret_cast<threadgroup const uint2 *>(
+              scratch.values + sparse_value_index<Staged>(8 * d + fm, 4 * fn));
+          const uint2 early = planes[0];
+          mma(output[d], int8_pair(early.x), weights[0]);
+          mma(output[d + 1], int8_pair(early.y), weights[0]);
+          mma(output[d], int8_pair(early.x >> 8), weights[1]);
+          mma(output[d + 1], int8_pair(early.y >> 8), weights[1]);
+          const uint2 late = planes[4096 / sizeof(uint2)];
+          mma(output[d], int8_pair(late.x), weights[2]);
+          mma(output[d + 1], int8_pair(late.y), weights[2]);
+          mma(output[d], int8_pair(late.x >> 8), weights[3]);
+          mma(output[d + 1], int8_pair(late.y >> 8), weights[3]);
+        }
+      } else {
 #pragma unroll
-      for (uint d = 0; d < 32; ++d) {
-        conditional_t<Packed, SparseNvfp4ValueRun, ValueRun<Staged>> run;
-        run.load(scratch.values + sparse_value_index<Staged>(8 * d + fm, 4 * fn));
-        mma(output[d], run.step(0), weights[0]);
-        mma(output[d], run.step(1), weights[1]);
-        mma(output[d], run.step(2), weights[2]);
-        mma(output[d], run.step(3), weights[3]);
+        for (uint d = 0; d < 32; ++d) {
+          conditional_t<Packed, SparseNvfp4ValueRun, ValueRun<Staged>> run;
+          run.load(scratch.values + sparse_value_index<Staged>(8 * d + fm, 4 * fn));
+          mma(output[d], run.step(0), weights[0]);
+          mma(output[d], run.step(1), weights[1]);
+          mma(output[d], run.step(2), weights[2]);
+          mma(output[d], run.step(3), weights[3]);
+        }
       }
     }
     // PV's reads of the stage and every lane's reads of the entries end

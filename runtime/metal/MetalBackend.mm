@@ -359,6 +359,8 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
 // fewer threads than their dispatch takes (576 for vocabulary search on an
 // M1 Max). Request their dispatch limit when compiling those pipelines.
 NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
+    if (name == "verify_gdn_fused_table16f_vh32_f32_sg16")
+        return 16 * 32;
     if (name == "decode_sample_vocabulary_search" || name == "decode_sample_vocabulary_draw")
         return SPLASH_TARGET_VOCABULARY_THREADS;
     if (name == "block_indexer_select" || name == "block_indexer_select_tree")

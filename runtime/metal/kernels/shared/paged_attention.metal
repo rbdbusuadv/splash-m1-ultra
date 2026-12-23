@@ -141,7 +141,9 @@ PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g16_d128_w2047, 2, 16, 128, 2047,
 // (32 x Group / Parts threads). Slots, partials and statistics are the MPP
 // tile's, so the reduces below combine them unchanged. There are no INT8
 // query codes: the register tile reads INT8 keys as exact half already.
-#define SGF_ATTENTION_SPLIT(Name, Heads, Group, HeadDim, Window, CacheElement)                                 \
+// Packs partitions the independent simdgroups of a logical tile part
+// across smaller threadgroups. Each retains its row range and split order.
+#define SGF_SPLIT_GROUPS(Name, Heads, Group, HeadDim, Window, CacheElement, Packs, Wide)                      \
   kernel void Name(                                                                                           \
       device bfloat *queries [[buffer(0)]],                                                                   \
       device float *partials [[buffer(1)]],                                                                   \
@@ -150,19 +152,24 @@ PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g16_d128_w2047, 2, 16, 128, 2047,
       device const SplashKvPage *page_table1 [[buffer(4)]],                                                   \
       device const SplashKvPage *page_table2 [[buffer(5)]],                                                   \
       device const SplashKvPage *page_table3 [[buffer(6)]],                                                   \
-      device const SplashKvPage *page_table4 [[buffer(7)]], \
-      device const SplashKvPage *page_table5 [[buffer(8)]], \
-      device const SplashKvPage *page_table6 [[buffer(9)]], \
-      device const SplashKvPage *page_table7 [[buffer(10)]], \
-      device const SplashTreeRow *tree [[buffer(11)]],                                                         \
-      device const SplashLaneRows *layout [[buffer(12)]],                                                      \
-      constant SplashAttentionParams &params [[buffer(13)]],                                                   \
-      uint3 group [[threadgroup_position_in_grid]],                                                           \
-      uint sg [[simdgroup_index_in_threadgroup]],                                                             \
+      device const SplashKvPage *page_table4 [[buffer(7)]],                                                   \
+      device const SplashKvPage *page_table5 [[buffer(8)]],                                                   \
+      device const SplashKvPage *page_table6 [[buffer(9)]],                                                   \
+      device const SplashKvPage *page_table7 [[buffer(10)]],                                                  \
+      device const SplashTreeRow *tree [[buffer(11)]],                                                        \
+      device const SplashLaneRows *layout [[buffer(12)]],                                                     \
+      constant SplashAttentionParams &params [[buffer(13)]],                                                  \
+      uint3 physical [[threadgroup_position_in_grid]],                                                        \
+      uint wave [[simdgroup_index_in_threadgroup]],                                                           \
       uint lane [[thread_index_in_simdgroup]]) {                                                              \
     constexpr uint Parts = SPLASH_ATTENTION_TILE_PARTS(Group);                                                \
     constexpr uint Simdgroups = Group / Parts;                                                                \
-    threadgroup uint query_stage[Simdgroups * 32 * (HeadDim / 8)];                                            \
+    constexpr uint Waves = Simdgroups / Packs;                                                                \
+    static_assert(Waves * Packs == Simdgroups);                                                               \
+    constexpr uint Words = 32 * (HeadDim / 8);                                                                \
+    threadgroup metal::conditional_t<Wide, float2, uint> query_stage[Waves * Words];                          \
+    const uint3 group(physical.x / Packs, physical.y, physical.z);                                            \
+    const uint sg = (physical.x % Packs) * Waves + wave;                                                      \
     const uint split = group.z, kv_head = group.x / Parts;                                                    \
     const uint s = splash_attention_sequence_of_tile(params, group.y);                                        \
     constant SplashAttentionSequence &sequence = params.sequence[s];                                          \
@@ -174,12 +181,14 @@ PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g16_d128_w2047, 2, 16, 128, 2047,
             group.x % Parts, sequence.split_count);                                                           \
     if (!tile.active || split >= tile.splits || sg >= Simdgroups)                                             \
       return;                                                                                                 \
-    q8sgf::tile<Heads, Group, CacheElement, SPLASH_ATTENTION_TILE_ROWS / Parts, HeadDim, Window>(             \
-        queries + tile.offset, SPLASH_LANE_BINDING(s, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5, page_table6, page_table7),   \
+    q8sgf::tile<Heads, Group, CacheElement, SPLASH_ATTENTION_TILE_ROWS / Parts, HeadDim, Window, Wide>(       \
+        queries + tile.offset, SPLASH_LANE_BINDING(s, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5, page_table6, page_table7), \
         params.kv, kv_head, tile.first_position, tile.active_rows, tile.splits, split, partials, statistics,  \
         tile.first_slot + split, splash_attention_tree(params, sequence, rows, tree, tile.first_position),    \
-        sg, lane, query_stage);                                                                               \
+        sg, lane, query_stage + wave * Words);                                                                \
   }
+#define SGF_ATTENTION_SPLIT(Name, Heads, Group, HeadDim, Window, CacheElement) \
+  SGF_SPLIT_GROUPS(Name, Heads, Group, HeadDim, Window, CacheElement, 1, false)
 
 SGF_ATTENTION_SPLIT(attention_q8_split_sgf, 4, 6, 256, 0, int8_t)
 SGF_ATTENTION_SPLIT(attention_q8_split_sgf_kv2_g8, 2, 8, 256, 0, int8_t)
@@ -196,6 +205,9 @@ SGF_ATTENTION_SPLIT(attention_bf16_split_sgf_kv4_g8_d128, 4, 8, 128, 0, bfloat)
 SGF_ATTENTION_SPLIT(attention_bf16_split_sgf_kv4_g8_d128_w512, 4, 8, 128, 512, bfloat)
 SGF_ATTENTION_SPLIT(attention_bf16_split_sgf_kv2_g16_d128, 2, 16, 128, 0, bfloat)
 SGF_ATTENTION_SPLIT(attention_bf16_split_sgf_kv2_g16_d128_w2047, 2, 16, 128, 2047, bfloat)
+SGF_SPLIT_GROUPS(attention_bf16_split_sgf_kv2_g16_d128_small, 2, 16, 128, 0, bfloat, 4, true)
+SGF_SPLIT_GROUPS(attention_bf16_split_sgf_kv2_g16_d128_w2047_small, 2, 16, 128, 2047, bfloat, 4, false)
+#undef SGF_SPLIT_GROUPS
 #undef SGF_ATTENTION_SPLIT
 
 // Bindings: the partials and statistics, the projection's packed rows (a

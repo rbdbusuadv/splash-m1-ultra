@@ -267,7 +267,7 @@ struct QsaIndexer final {
   // Each lane's rows on the device (a prefill chunk's one sequence), which
   // the projection reads; a verify's tree rows (each lane's chain), and its
   // rows' block keys and row masks.
-  metal::MetalBuffer laneRows, tree, blockKeys, rowMasks;
+  metal::MetalBuffer laneRows, tree, blockKeys, rowMasks, selectScratch;
 };
 
 // A value in [-1, 1) of `index` under `seed`.
@@ -366,6 +366,11 @@ QsaIndexer qsaIndexer(metal::MetalBackend &backend, const AttentionFixturePlan &
   for (uint32_t lane = 0; lane < lanes; ++lane)
     static_cast<ops::LaneRows *>(result.laneRows.contents())[lane] = {lane * rows, rows};
   if (prefill) return result;
+  // Qwen4Steps only allocates the sharded tree selection scratch where the
+  // largest anchor can reach it. A short context binds no extra buffer.
+  if (BlockIndexer::shardsSelection(*std::max_element(result.firstPositions.begin(), result.firstPositions.end())))
+    result.selectScratch = backend.allocateBuffer(uint64_t{laneRows} * BlockIndexer::selectScratchRowBytes(),
+                                                  metal::BufferStorage::Private, "attention-sweep-select");
   result.tree = sharedBuffer<ops::TreeRow>(backend, laneRows, "attention-sweep-tree-rows");
   for (uint32_t row = 0; row < laneRows; ++row)
     static_cast<ops::TreeRow *>(result.tree.contents())[row] = test::chainRow(row % rows);
@@ -402,7 +407,10 @@ QsaBlocks qsaBlocks(metal::MetalBackend &backend, const AttentionFixturePlan &pl
                                           located ? metal::BufferStorage::Shared : metal::BufferStorage::Private,
                                           "attention-sweep-lists"),
                    sharedBuffer<uint32_t>(backend, result.lists, "attention-sweep-counts"), stride, 0};
-  if (indexer) result.indexer = qsaIndexer(backend, plan, prefill, words * 32);
+  if (indexer) {
+    result.indexer = qsaIndexer(backend, plan, prefill, words * 32);
+    result.blocks.rowMasks = result.indexer->rowMasks;
+  }
   return result;
 }
 
@@ -477,7 +485,8 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
                                       {indexer->tables, 0},
                                       kQsaTopBlocks,
                                       qsa.words,
-                                      qsa.words * 32};
+                                      qsa.words * 32,
+                                      plans.attentionTile()};
       BlockIndexer::addTreeProjectPool(graph, indexer->query, indexer->key, {indexer->norm, true}, indexer->ropeCos,
                                        indexer->ropeSin, indexer->queries,
                                        {indexer->records, indexer->counts, indexer->laneRecords, indexer->keys,
@@ -485,13 +494,13 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
                                        indexer->blockKeys, {indexer->norm, true}, indexer->inverseFrequencies, 1.0F,
                                        rows, plans.calibration().simdgroupMma);
       BlockIndexer::addTreeSelect(graph, indexer->queries, indexer->blockKeys, indexer->scores, qsa.bitmaps,
-                                  indexer->rowMasks, rows);
+                                  indexer->rowMasks, rows, indexer->selectScratch);
     } else {
       BlockIndexer::addProject(graph, indexer->query, indexer->key, {indexer->norm, true}, indexer->ropeCos,
                                indexer->ropeSin, indexer->queries, indexer->keys, indexer->laneRows,
                                {plan.lanes, plan.lanes * plan.rows, plan.rows});
       const ops::IndexerSequence sequence{plan.rows, indexer->firstPositions[0], indexer->tables[0], 0,
-                                          kQsaTopBlocks, qsa.words, qsa.words * 32};
+                                          kQsaTopBlocks, qsa.words, qsa.words * 32, plans.attentionTile()};
       BlockIndexer::addPool(graph, {indexer->records, indexer->counts[0], indexer->keys, indexer->pending[0]},
                             {indexer->norm, true}, indexer->inverseFrequencies, 1.0F, sequence,
                             plans.calibration().simdgroupMma);
@@ -504,7 +513,10 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
       sequences.push_back({lane, plan.rows, plan.histories[lane], lane * kv::attentionTiles(plan.rows)});
     PagedAttention::addBlockLists(graph, qsa.bitmaps, qsa.words, sequences, fixture.rows(), qsa.blocks);
   }
-  fixture.addGraph(graph, fixture.attentionPlan(plans), qsa.blocks);
+  // Verification must consume the same chain and per-row masks as the
+  // indexer that chose these blocks. Prefill has neither.
+  fixture.addGraph(graph, fixture.attentionPlan(plans), qsa.blocks, 0,
+                   qsa.indexer ? qsa.indexer->tree : metal::MetalBuffer{});
   return graph;
 }
 
@@ -876,7 +888,8 @@ int main(int argc, const char *argv[]) {
     std::cout << "{\"device\":\"" << backend.capabilities().deviceName << "\",\"kv_format\":\"" << kv::formatName(format) << "\",\"cases\":[";
     bool firstCase = true;
     for (const std::string &shape : shapes) {
-      const AttentionShape geometry = shapeOf(shape, format);
+      AttentionShape geometry = shapeOf(shape, format);
+      if (isSparse(shape) && !qsa.empty()) geometry.variant.selectedBlocks = kQsaTopBlocks;
       const std::string name = modelName(shape);
       const uint32_t shapeExtentPages =
           extentPages ? extentPages

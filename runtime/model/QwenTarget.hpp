@@ -300,7 +300,7 @@ struct QwenTargetPrefillSequence final {
   std::span<const metal::MetalBuffer> convolutionOut;
   std::span<const metal::MetalBuffer> recurrentIn;
   std::span<const metal::MetalBuffer> recurrentOut;
-  std::array<QwenTargetPrefillCapture, 2> captures{};
+  std::array<QwenTargetPrefillCapture, DispatchDraftCapturePlan::capacity> captures{};
   uint32_t captureCount = 0;
   // In row order, each inside (0, rows): a cached state's cell, whose
   // recurrent views are codes (ops::StateCodec).

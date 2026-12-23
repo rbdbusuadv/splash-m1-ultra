@@ -37,10 +37,10 @@ static_assert(GGUF_STAGED_STEP == kStep, "decode tiles split K like the staged t
 static_assert(GGUF_PREFILL_ROWS % kPrefillRows == 0, "prefill storage holds whole tiles");
 
 // One group of one column in MMA order: chunk c's element t of lo goes to 8 t + 2c, of hi to 8 t + 2c + 1.
-template <class F>
+template <class F, bool LowK = false>
 inline void stage_group(typename F::Payload w, typename F::Meta meta, ushort j, threadgroup half2 *tl,
                         threadgroup half *dst) {
-  dequant32_chunks<F>(w, meta, j, tl, [&](ushort c, half4 lo, half4 hi) {
+  dequant32_chunks<F, false, LowK>(w, meta, j, tl, [&](ushort c, half4 lo, half4 hi) {
 #pragma unroll
     for (ushort t = 0; t < 4; ++t) *reinterpret_cast<threadgroup half2 *>(dst + 8 * t + 2 * c) = half2(lo[t], hi[t]);
   });
@@ -140,7 +140,7 @@ inline device uchar *plane_group(device uchar *row, uint i, uint bytes) {
 // Early is for the kernels of 8-row tiles, whose few MMAs do not cover a load's latency: a meta unit's header loads a
 // step ahead, with the unit's first payload, and a step's activations before its decode (an MoE layer decodes 8 rows
 // 2.5-4.8% faster on an M1 Pro). Taller kernels, the 8-row tiles of a 32-row kernel among them, ran slower with both.
-template <class F, uint FM, bool Early = FM == 1, class Input>
+template <class F, uint FM, bool Early = FM == 1, bool LowK = false, class Input>
 inline void accumulate(Input x, device uchar *w0, device uchar *w1, device uchar *meta, uint input_size,
                        uint origin, threadgroup half *stage, threadgroup half2 *tl, uint lane, uint step_begin,
                        uint step_end, thread float2 (&acc)[FN][FM]) {
@@ -158,7 +158,7 @@ inline void accumulate(Input x, device uchar *w0, device uchar *w1, device uchar
     uint2 v[FM][2];
     if constexpr (Early) load_inputs<FM>(x, input_size, step * kStep, l, v);
     else if (step % F::MetaGroups == 0) hdr = F::loadMeta(plane_group(cm, step / F::MetaGroups, F::MetaBytes));
-    stage_group<F>(packed, hdr, ushort(step % F::MetaGroups), tl, stage + lane * kStride);
+    stage_group<F, LowK>(packed, hdr, ushort(step % F::MetaGroups), tl, stage + lane * kStride);
     if (step + 1 < step_end) {
       packed = F::load(plane_group(c0, step + 1, F::P0), plane_group(c1, step + 1, F::P1));
       if constexpr (Early)

@@ -208,6 +208,15 @@ inline vec<OperandType<F, true>, 2> operand_f32(typename F::Chunk ch, uint f, th
   return f & 1 ? v * OperandType<F, true>(16) : v;
 }
 
+// A Q8_0 word supplies one ordinary pair and one Table16F pair scaled by 16.
+// Toggle each signed byte's sign bit to bias it by 128. The same xor sets
+// the half exponent for an ulp of 1 or 16, so subtraction recovers the exact
+// signed operands without a separate multiply for the second pair.
+inline half4 q80_table16f_word(uint word) {
+  const ushort4 biased = ushort4(as_type<uchar4>(word)) ^ ushort4(0x6480, 0x6480, 0x7480, 0x7480);
+  return as_type<half4>(biased) - half4(1152, 1152, 18432, 18432);
+}
+
 // MLX affine 4-bit over whole spans, whose F32 chains take nibble_subnormal.
 template <class F> struct NibbleSpan { static constexpr constant bool value = false; };
 template <uint Groups> struct NibbleSpan<FmtAffine<4, Groups>> { static constexpr constant bool value = Groups >= 2; };
@@ -520,8 +529,17 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
         for (uint q = 0; q < 2; ++q)
 #pragma unroll
           for (uint nf = 0; nf < 2; ++nf) {
+            if constexpr (L == 1 && Ep == EpNone) {
+              const half4 lo = q80_table16f_word(ch[nf][q].x);
+              const half4 hi = q80_table16f_word(ch[nf][q].y);
+              a[q][nf][0] = lo.xy;
+              a[q][nf][1] = lo.zw;
+              a[q][nf][2] = hi.xy;
+              a[q][nf][3] = hi.zw;
+            } else {
 #pragma unroll
-            for (uint f = 0; f < 4; ++f) a[q][nf][f] = operand_f32<F>(ch[nf][q], f, lut);
+              for (uint f = 0; f < 4; ++f) a[q][nf][f] = operand_f32<F>(ch[nf][q], f, lut);
+            }
             cs[nf][q] = F::coef(mt[nf][q], 0).s.x;
           }
         if (i + 1 < n) fetch(i + 1);
@@ -1088,6 +1106,86 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
 }
 
 } // namespace gguf_sg
+
+// Qwen4's 8192 -> 256 Table16F projection on the 48-core M1 Ultra.
+// One simdgroup covers eight columns and one 512-input partition. This
+// exposes 512 independent simdgroups (was 256) and 32 independent final
+// reductions (was four), with the original [split][row][column] scratch.
+kernel void gguf_decode_sgf_q80_l1_a_narrow(
+    device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],
+    device const uint2 *weights [[buffer(2)]], device const uchar *w1 [[buffer(3)]],
+    device const half *scales [[buffer(4)]], device bfloat *out [[buffer(5)]],
+    device coherent(device) float *partials [[buffer(6)]], device atomic_uint *counters [[buffer(7)]],
+    device const bfloat *aux [[buffer(8)]], constant GgufDecodeParams &p [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  (void)sums;
+  (void)w1;
+  (void)aux;
+  constexpr uint splits = 16, groups = 8192 / 32, perSplit = groups / splits;
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const uint col = tg.x * 8 + l.fm, c = l.fn / 2;
+  const uint g0 = tg.y * perSplit;
+  const uint plane = (col / QUANT_TILE_ROWS * groups + g0) * QUANT_TILE_ROWS + col % QUANT_TILE_ROWS;
+  const auto x = reinterpret_cast<device const vec<float, 8> *>(table) + g0 * 32 + l.fm * 4 + c;
+
+  // Pipeline two groups ahead. Each 32-input group has its own four MMAs,
+  // then one FP32 scale FMA into the partition sum, in group order.
+  uint2 bytes[2];
+  half d[2];
+  const auto fetch = [&](uint j) __attribute__((always_inline)) {
+#pragma unroll
+    for (uint i = 0; i < 2; ++i) {
+      const uint at = plane + (j + i) * QUANT_TILE_ROWS;
+      bytes[i] = weights[at * 4 + c];
+      d[i] = scales[at];
+    }
+  };
+  fetch(0);
+  float2 acc = 0;
+#pragma clang loop unroll(disable)
+  for (uint j = 0; j < perSplit; j += 2) {
+    const uint2 a[2] = {bytes[0], bytes[1]};
+    const half ds[2] = {d[0], d[1]};
+    if (j + 2 < perSplit) fetch(j + 2);
+#pragma unroll
+    for (uint i = 0; i < 2; ++i) {
+      const vec<float, 8> b = x[(j + i) * 32];
+      const auto v = reinterpret_cast<thread const float2 *>(&b);
+      const half4 lo = gguf_sg::q80_table16f_word(a[i].x), hi = gguf_sg::q80_table16f_word(a[i].y);
+      float2 dot = 0;
+      sgmatrix::mma_mixed(dot, lo.xy, v[0]);
+      sgmatrix::mma_mixed(dot, lo.zw, v[1]);
+      sgmatrix::mma_mixed(dot, hi.xy, v[2]);
+      sgmatrix::mma_mixed(dot, hi.zw, v[3]);
+      acc = fma(dot, float(ds[i]), acc);
+    }
+  }
+
+  const uint stride = p.out_stride, at = l.fn * stride + col;
+  device coherent(device) float *slot = partials + at;
+  slot[tg.y * 8 * stride] = acc.x;
+  slot[(tg.y * 8 + 1) * stride] = acc.y;
+  device atomic_uint *counter = counters + tg.x;
+  if (!split_arrive_last_simdgroup(counter, splits, lane)) return;
+  float2 total = 0;
+#pragma unroll
+  for (uint start = 0; start < splits; start += 4) {
+    float2 terms[4];
+#pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+      const uint s = start + j;
+      terms[j] = s == tg.y ? acc : float2(slot[s * 8 * stride], slot[(s * 8 + 1) * stride]);
+    }
+#pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+#pragma clang fp reassociate(off)
+      total += terms[j];
+    }
+  }
+  split_release(counter, lane);
+  out[at] = bfloat(total.x);
+  out[at + stride] = bfloat(total.y);
+}
 
 // Table16 for `lanes` eight-row tiles of `width` inputs: one simdgroup per (span, row).
 kernel void decode_linear_gguf_prepare(device const bfloat *input [[buffer(0)]],

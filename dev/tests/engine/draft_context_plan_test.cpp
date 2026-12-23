@@ -185,6 +185,28 @@ void testJunctionAndLatestReplayAreBothMaterialized() {
 }
 
 void testCompactDispatchCaptures() {
+  // A long merged span, three separate spans, and disjoint captures.
+  for (const auto &wide : {cachedPlan(0, 4097, {1, 2049}), cachedPlan(0, 4097, {1800, 3600}),
+                           cachedPlan(0, 7000, {3072, 6144})}) {
+    for (uint32_t start : {0u, 1u}) {
+      const auto large = draftCaptureSpansForDispatch(wide, start, start + 4096);
+      uint32_t idx = 0, rows = 0;
+      for (uint32_t offset : {0u, 2048u}) {
+        const auto small = draftCaptureSpansForDispatch(wide, start + offset, start + offset + 2048);
+        for (const auto &ref : small) {
+          require(idx < large.size(), "missing window piece");
+          const auto &value = large[idx++];
+          require(value.absoluteBegin == ref.absoluteBegin && value.absoluteEnd == ref.absoluteEnd &&
+                      value.compactDestinationRow == rows && value.resetDraftState == ref.resetDraftState &&
+                      value.activeRows == ref.activeRows && value.materializationRows == ref.materializationRows,
+                  "changed ring window capture");
+          rows += ref.absoluteEnd - ref.absoluteBegin;
+        }
+      }
+      require(large.size() == idx, "unexpected extra window piece");
+    }
+  }
+
   const auto plan = cachedPlan(0, 7000, {4096});
   const auto first = draftCaptureSpansForDispatch(plan, 2000, 4000);
   require(first.size() == 1 && first[0].absoluteBegin == 2048 &&
@@ -248,7 +270,7 @@ void testCheckpointWindowsAcrossSmallDispatches() {
   };
   constexpr uint32_t window = model::ExecutionLimits::draftContextTokens;
   for (const auto &plan : plans) {
-    for (uint32_t budget : {64U, 256U, 1376U, 2048U}) {
+    for (uint32_t budget : {64U, 256U, 1376U, 2048U, 4096U}) {
       std::vector<uint32_t> state;
       for (uint32_t row = plan.replayBegin - std::min(plan.replayBegin, window);
            row < plan.replayBegin; ++row)
@@ -300,8 +322,10 @@ void testRestoresDraftStateFlag() {
 }
 
 void testInvalidInputs() {
-  const auto plan = activePlan(0, 4096);
-  rejects([&] { (void)draftCaptureSpansForDispatch(plan, 0, 2049); },
+  constexpr auto maximum = model::ExecutionLimits::prefillTokenBudget;
+  const auto plan = activePlan(0, maximum + 1);
+  static_cast<void>(draftCaptureSpansForDispatch(plan, 0, maximum));
+  rejects([&] { (void)draftCaptureSpansForDispatch(plan, 0, maximum + 1); },
           "invalid target-prefill dispatch range", "oversized dispatch was accepted");
   rejects([] { (void)cachedPlan(0, 4096, {2048, 1024}); },
           "draft materialization boundaries are not sorted and unique",

@@ -11,6 +11,12 @@
                     Layout, W)
 GDN_DECODE_SHAPES(GDN_DECODE_ENTRY, GDN_DECODE_TABLE_ENTRY)
 
+// The 48-core Apple7 comparison: only Qwen4-35B's one-lane, narrow
+// Table16F decode with float norms and state. Keep Table16F's four rows
+// in flight and the same per-row reductions as its eight-simdgroup entry.
+GDN_DECODE_TABLE_KERNEL(verify_gdn_fused_table16f_vh32_f32_sg16, 16, 32, 128, 8192, 12544,
+                        SPLASH_GDN_NARROW_ROWS, gguf_sg::Table16F, float, float, 16)
+
 #undef GDN_DECODE_ENTRY
 #undef GDN_DECODE_TABLE_ENTRY
 #undef GDN_DECODE_SHAPES

@@ -725,6 +725,8 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // rows to a verify block a lane (ExecutionLimits::stepRows); a runtime of more
 // lanes than a step holds is refused.
 //
+// The 4096-row prefill budget grows the row-dependent scratch and
+// attention slots. The independent decode pins stay unchanged.
 // A default runtime's arenas are pinned to the byte: `decode`, Apple9's and
 // Apple10's (Apple11 plans as Apple10), and `prefill`, Apple9's, Apple10's
 // and Apple11's, are what model::plannedDecodeBytes and plannedPrefillBytes
@@ -732,8 +734,7 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // leaves as they are. A dense target's prefill arena holds its two half
 // chunks' group cell, one GDN layer's state (3.26 MB on Qwen3.8-27B). The
 // 20-core Apple10 (an M5 Pro) runs a MoE target's chunks whose routes average
-// 64 an expert on 64-row expert tiles (the 35B's 2048 rows), whose scratch
-// holds 32 grouped rows more past the routes than the 32-row tiles' (160 KiB).
+// at least 64 per expert on 64-row expert tiles where compiled.
 // Apple9's prefill arena holds the split partials of its chunks' staged plans
 // of up to 128 rows (kApple9PrefillDecodeTileRows), against 64 on Apple10 and
 // Apple11: 6.4 MB more on the 35B, 8.5 MB on Flash-Next, 4.7 MB on
@@ -743,7 +744,8 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // its decode and prefill arenas each hold its mix norms' dot parts and
 // counters (ops::HyperNormScratch), a page each.
 void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loaded, std::array<uint64_t, 2> decode,
-                               std::array<uint64_t, 3> prefill) {
+                               std::array<uint64_t, 3> prefill2048, std::array<uint64_t, 3> prefill4096) {
+  const auto &prefill = model::kPrefillRows == 4096 ? prefill4096 : prefill2048;
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
   const auto four = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, parts);
   const auto eight = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, parts, 8);
@@ -788,6 +790,27 @@ void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loade
       fewer = decode;
     }
   }
+}
+
+// The 48-core Apple7 experiment uses the sparse 35B geometry and BF16 KV.
+// Compare planned bytes for the default four lanes in both chunk sizes.
+void checkQwen4UltraArenas() {
+  const auto loaded = loadedModel<model::Qwen4ExpWeights>(model::kQwen4_35BLayout, test::qwen4_35bDraft());
+  const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::BFloat16, ops::GdnStateFormat::Float32,
+                                                     model::StreamedParts::loaded(loaded));
+  DeviceCapabilities device;
+  device.appleGpuFamily = 7;
+  device.gpuCoreCount = 48;
+  device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
+  const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
+  const uint64_t prefill = model::plannedPrefillBytes(geometry, plans);
+  const uint64_t decode = model::plannedDecodeBytes(geometry, plans);
+  std::cout << "Qwen4-35B-A3B Apple7 48 cores, BF16 KV, " << geometry.target.lanes << " lanes, "
+            << model::kPrefillRows << " rows, prefill " << prefill << " bytes, decode " << decode << " bytes\n";
+  static_assert(model::kPrefillRows == 2048 || model::kPrefillRows == 4096);
+  constexpr uint64_t expected = model::kPrefillRows == 4096 ? 1'571'651'584 : 945'143'808;
+  require(geometry.target.lanes == 4 && prefill == expected && decode == 413'614'080,
+          "Qwen4-35B-A3B Apple7 arena sizes changed");
 }
 
 void checkInklingMixScratch() {
@@ -1310,6 +1333,7 @@ int main() {
     checkPrefillInt8Scratch();
     checkAneFfnSplitScratch();
     checkInklingMixScratch();
+    checkQwen4UltraArenas();
     checkFamilyActivations();
     checkLaneScratch(loadedModel<model::Qwen3_8Weights>());
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>());
@@ -1317,13 +1341,17 @@ int main() {
     // Decode arenas: a layer's transient tensors share one region by phase (TargetArena), and the draft
     // selector's partial ids and values are sized for its most shards (32), two buffers of four lanes' 28 positions.
     checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {443'416'576, 424'689'664},
-                              {517'390'336, 498'663'424, 498'663'424});
+                              {517'390'336, 498'663'424, 498'663'424},
+                              {1'011'089'408, 992'362'496, 992'362'496});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {270'221'312, 263'602'176},
-                              {320'421'888, 307'544'064, 307'380'224});
+                              {320'421'888, 307'544'064, 307'380'224},
+                              {626'376'704, 613'482'496, 613'335'040});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {405'078'016, 397'148'160}, {815'497'216, 799'113'216, 799'113'216});
+                              {405'078'016, 397'148'160}, {815'497'216, 799'113'216, 799'113'216},
+                              {1'545'617'408, 1'529'430'016, 1'529'233'408});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {183'189'504, 179'863'552}, {598'278'144, 590'446'592, 590'233'600});
+                              {183'189'504, 179'863'552}, {598'278'144, 590'446'592, 590'233'600},
+                              {1'183'662'080, 1'175'830'528, 1'175'617'536});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());

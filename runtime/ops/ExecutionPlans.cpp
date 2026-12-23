@@ -272,7 +272,10 @@ MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows
 }
 
 AttentionWorkspace ExecutionPlans::sequenceAttentionWorkspace(uint32_t queryHeads, kv::Layout layout) const {
-  return PagedAttention::workspace(kAttentionSequenceSplits, queryHeads, layout);
+  // A sparse attention dispatch must hold one slot per query tile even
+  // when the target prefill budget exceeds the normal split workspace.
+  const auto slots = std::max(kAttentionSequenceSplits, kv::attentionTiles(SPLASH_PREFILL_TOKEN_BUDGET));
+  return PagedAttention::workspace(slots, queryHeads, layout);
 }
 
 AttentionWorkspace ExecutionPlans::laneAttentionWorkspace(uint32_t queryHeads, kv::Layout layout) const {

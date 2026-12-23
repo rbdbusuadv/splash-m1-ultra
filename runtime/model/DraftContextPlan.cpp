@@ -78,11 +78,9 @@ planDraftContext(uint32_t replayBegin, uint32_t replayEnd,
   return result;
 }
 
-// A dispatch holds at most two capture spans (DispatchDraftCapturePlan):
-// every span after the first is at least draftContextTokens long, so a third
-// would need a dispatch of more rows than the window, 2048.
-static_assert(model::ExecutionLimits::prefillTokenBudget <= model::ExecutionLimits::draftContextTokens);
-
+// Intersect target dispatches one draft window at a time. This preserves
+// the same compact capture offsets and ring writes as separate target
+// chunks. Even a single merged capture may exceed one draft window.
 DispatchDraftCapturePlan
 draftCaptureSpansForDispatch(const DraftContextPlan &plan,
                              uint32_t dispatchBegin, uint32_t dispatchEnd) {
@@ -95,33 +93,37 @@ draftCaptureSpansForDispatch(const DraftContextPlan &plan,
 
   DispatchDraftCapturePlan result;
   uint32_t compactRow = 0;
-  for (const DraftCaptureSpan &span : plan.captureSpans) {
-    const uint32_t begin = std::max(span.begin, dispatchBegin);
-    const uint32_t end = std::min(span.end, dispatchEnd);
-    if (begin >= end)
-      continue;
-    if (result.count == result.values.size()) {
-      throw std::logic_error(
-          "more than two draft capture spans intersect one dispatch");
-    }
-    DispatchDraftCaptureSpan capture{
-        begin, end, compactRow, span.resetDraftState && begin == span.begin,
-        0,     0};
-    for (const DraftBoundaryPlan &boundary : plan.boundaries) {
-      const uint32_t segmentBegin = std::max(begin, boundary.captureBegin);
-      const uint32_t segmentEnd = std::min(end, boundary.boundary);
-      if (segmentBegin >= segmentEnd)
+  for (uint32_t first = dispatchBegin; first < dispatchEnd;) {
+    const uint32_t limit = first + std::min(dispatchEnd - first, model::ExecutionLimits::draftContextTokens);
+    for (const DraftCaptureSpan &span : plan.captureSpans) {
+      const uint32_t begin = std::max(span.begin, first);
+      const uint32_t end = std::min(span.end, limit);
+      if (begin >= end)
         continue;
-      uint32_t &rows = boundary.purpose == DraftBoundaryPurpose::Active
-                           ? capture.activeRows
-                           : capture.materializationRows;
-      rows += segmentEnd - segmentBegin;
+      if (result.count == result.values.size()) {
+        throw std::logic_error(
+            "draft capture capacity exceeded");
+      }
+      DispatchDraftCaptureSpan capture{
+          begin, end, compactRow, span.resetDraftState && begin == span.begin,
+          0,     0};
+      for (const DraftBoundaryPlan &boundary : plan.boundaries) {
+        const uint32_t segmentBegin = std::max(begin, boundary.captureBegin);
+        const uint32_t segmentEnd = std::min(end, boundary.boundary);
+        if (segmentBegin >= segmentEnd)
+          continue;
+        uint32_t &rows = boundary.purpose == DraftBoundaryPurpose::Active
+                             ? capture.activeRows
+                             : capture.materializationRows;
+        rows += segmentEnd - segmentBegin;
+      }
+      if (capture.activeRows + capture.materializationRows != end - begin) {
+        throw std::logic_error("draft capture accounting is incomplete");
+      }
+      result.values[result.count++] = capture;
+      compactRow += end - begin;
     }
-    if (capture.activeRows + capture.materializationRows != end - begin) {
-      throw std::logic_error("draft capture accounting is incomplete");
-    }
-    result.values[result.count++] = capture;
-    compactRow += end - begin;
+    first = limit;
   }
   return result;
 }

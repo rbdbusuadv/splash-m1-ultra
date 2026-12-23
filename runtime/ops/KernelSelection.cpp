@@ -231,7 +231,10 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
   const uint32_t cores = calibration.cores;
   if (calibration.simdgroupMma && w.rows > kMaximumMmaStagedRows) {
     // Apple7/8 split K where the grid of 64-by-64 tiles is too small for the cores.
-    const uint64_t grid = uint64_t{(w.rows + 63) / 64} * (n / GGUF_TILE_COLUMNS);
+    // Keep the original partition count and summation order when joining
+    // two 2,048-row M1 Ultra prefill chunks into a single target dispatch.
+    const auto tierRows = step == StepKind::Prefill && cores == 48 ? std::min(w.rows, 2048u) : w.rows;
+    const uint64_t grid = uint64_t{(tierRows + 63) / 64} * (n / GGUF_TILE_COLUMNS);
     const ProjectionCalibration::DecodePrefillSplits &decode = p.decodePrefillSplits;
     const bool decodeDeep = step == StepKind::Decode && !decode.tiers.empty() && k >= decode.minInputs &&
                             grid <= uint64_t{decode.maxGridPerCore} * cores;
@@ -609,10 +612,10 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // rows, their tiles running 8-, 16-, 32- or 64-row matmuls by their live
 // rows; a row's bits are the same on every tile. From 20 cores Inkling-2-Mini
 // (8 of 128) takes them from 1024 rows, the 35B and the 122B (8 of 256) at
-// 2048; on the 16-core Inkling-2-Mini at 2048 alone. Flint and Flash-Next
-// never do (a 2048-row chunk averages 48 and 40 routes an expert), and
-// Flint's routing, of two shared slices, has no 64-row passes (MoePlan
-// refuses them). The int8 passes, whose tile holds 32 rows
+// 2048. Flint reaches 64 routes per expert at 2731 rows, but two
+// shared slices have no 64-row passes. Keep those routings on smaller
+// tiles even when the wider prefill budget crosses the threshold.
+// The int8 passes, whose tile holds 32 rows
 // (GGUF_PREFILL_INT8_ROWS), keep 32-row tiles.
 //
 // A chunk's experts run the int8 passes where its dense projections run the
@@ -656,7 +659,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   config.expertTile = !calibration.simdgroupMma && step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
                           ? MoeExpertTile::M16
                       : routes <= smallTileRoutes * shape.experts ? MoeExpertTile::M8
-                      : step == StepKind::Prefill && !config.int8Passes &&
+                      : step == StepKind::Prefill && !config.int8Passes && shape.sharedSlices != 2 &&
                               routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
                           ? MoeExpertTile::M64
                           : MoeExpertTile::M32;

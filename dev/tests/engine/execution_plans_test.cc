@@ -468,9 +468,8 @@ void ggufMoePlans() {
   MoeShape eightOf128 = shape;
   eightOf128.experts = 128;
   // Flint's routing (a sigmoid router's top 6 of 256 experts and two ungated
-  // shared slices), whose chunks average at most 48 routes an expert, takes
-  // 64-row tiles on no device, and a plan of it on them throws: its passes
-  // have no 64-row kernels.
+  // shared slices) reaches 64 routes per expert at row 2731 and 96 at
+  // 4096. Its two slices cannot use 64-row kernels at any chunk size.
   MoeShape flint = shape;
   flint.expertsPerToken = 6;
   flint.router = MoeRouter::SigmoidNormalized;
@@ -493,6 +492,19 @@ void ggufMoePlans() {
       require(plans.moe(flint, kRouterFormat, rows, StepKind::Prefill).tileRows() <= 32,
               "Flint's MoE prefill plan on Apple" + std::to_string(family) + ", " + std::to_string(cores) +
                   " cores, at " + std::to_string(rows) + " rows runs 64-row tiles");
+    // Compare identical route counts on either side of the threshold.
+    // A single shared slice still has a compiled 64-row pass.
+    if constexpr (SPLASH_PREFILL_TOKEN_BUDGET >= 2731) {
+      MoeShape single = shape;
+      single.expertsPerToken = flint.expertsPerToken;
+      for (uint32_t rows : {2730U, 2731U, SPLASH_PREFILL_TOKEN_BUDGET}) {
+        const auto tile = [&](const MoeShape &block) {
+          return plans.moe(block, kRouterFormat, rows, StepKind::Prefill).tileRows();
+        };
+        require(tile(flint) == 32 && tile(single) == (sixtyFour && rows >= 2731 ? 64U : 32U),
+                "shared-slice routing selected the wrong prefill tile at " + std::to_string(rows) + " rows");
+      }
+    }
     for (const MoeShape &block : {shape, eightOf128}) {
       for (uint32_t lanes = 1; lanes <= 4; ++lanes)
         require(plans.moe(block, kRouterFormat, lanes * 16, StepKind::Decode).tileRows() <= 32,

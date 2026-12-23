@@ -50,7 +50,8 @@ public:
   // one every kProgramStep rows from kMinimumRows to the prefill budget,
   // since an evaluation costs the ANE its function's rows. The least is
   // 1.7.0's.
-  static constexpr uint32_t kProgramStep = 128, kMinimumRows = 512, kMaximumRows = SPLASH_PREFILL_TOKEN_BUDGET;
+  // Keep the ANE program cap unchanged when enlarging GPU prefill chunks.
+  static constexpr uint32_t kProgramStep = 128, kMinimumRows = 512, kMaximumRows = 2048;
   static constexpr uint32_t kMmaMinimumRows = 128;
   static constexpr uint32_t kMmaTwoStepRows = 6 * kProgramStep + 1;
   [[nodiscard]] static constexpr uint32_t minimumFunctionRows(bool mma) noexcept {

@@ -2458,7 +2458,7 @@ struct Runtime::Impl {
         }
     }
 #endif
-    std::array<DFlashPrefillSpan, kLaneCount * 2> spans{};
+    std::array<DFlashPrefillSpan, kLaneCount * DispatchDraftCapturePlan::capacity> spans{};
     uint32_t spanCount = 0;
     std::vector<DFlashWindowCapture> windowCaptures;
     for (const PrefillSequence &sequence : chunk.sequences) {

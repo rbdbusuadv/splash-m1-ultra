@@ -58,14 +58,32 @@ inline void dequant_chunk(typename F::Chunk q, QuantCoef k, threadgroup half2 *t
     hi = select(hi, -hi, bool4(s & 16, s & 32, s & 64, s & 128));
   }
 }
-template <class F, bool WideDirect = false, class Sink>
+// Apple7/8 MMA expert tiles only. Q4_K and Q5_K expose each pair
+// of unsigned codes in the low bits of two halfwords. As half subnormals
+// they are exactly the codes times 2^-24. Widen before taking the fma,
+// cancelling that factor in the group's fp32 scale. Keep the minimum, the
+// half rounding and every product and accumulation where they were.
+inline half2 column_k_pair(uint bits, float scale, float minimum) {
+  const float2 code = float2(as_type<half2>(bits));
+  return half2(fma(code, float2(scale), float2(minimum)));
+}
+
+template <class F, bool WideDirect = false, bool LowK = false, class Sink>
 inline void dequant32_chunks(typename F::Payload w, typename F::Meta meta, ushort j, threadgroup half2 *tl, Sink sink) {
   QuantCoef k;
   if constexpr (F::ScaleInChunk) k = F::coef(meta, F::chunk(w, 0)); else k = F::coef(meta, j);
 #pragma unroll
   for (ushort c = 0; c < 4; ++c) {
     half4 lo, hi;
-    dequant_chunk<F, WideDirect>(F::chunk(w, c), k, tl, lo, hi);
+    if constexpr (LowK && (F::Id == GGUF_FMT_Q4K || F::Id == GGUF_FMT_Q5K)) {
+      static_assert(F::Zero == 0 && F::Group == 32, "one unsigned group per scale");
+      const float scaled = k.s.x * 0x1p24f;
+      const uint4 p = F::codes(F::chunk(w, c));
+      lo = half4(column_k_pair(p.x, scaled, k.m.x), column_k_pair(p.y, scaled, k.m.x));
+      hi = half4(column_k_pair(p.z, scaled, k.m.x), column_k_pair(p.w, scaled, k.m.x));
+    } else {
+      dequant_chunk<F, WideDirect>(F::chunk(w, c), k, tl, lo, hi);
+    }
     sink(c, lo, hi);
   }
 }

@@ -90,8 +90,8 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
 #define GDN_DECODE_TABLE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Layout, W) \
   GDN_DECODE_STATES(GDN_DECODE_TABLE_KERNEL, Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, 8, Layout, W)
 GDN_DECODE_SHAPES(GDN_DECODE_ENTRY, GDN_DECODE_TABLE_ENTRY)
-// Table16F: the fp32 table of Apple7/8's register tile, whose GDN runs eight
-// simdgroups at any lanes (ops::kApple7Gdn), so it has no _sg16 entries.
+// Table16F: the fp32 table of Apple7/8's register tile. The narrow
+// vh32_f32 comparison for the 48-core M1 Ultra is in gdn_sg16.metal.
 GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16f, 16, 48, 128, 10240, 16640, gguf_sg::Table16F, bfloat)
 GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16f_vh32, 16, 32, 128, 8192, 12544, gguf_sg::Table16F, bfloat)
 GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16f_f32, 16, 48, 128, 10240, 16640, gguf_sg::Table16F, float)

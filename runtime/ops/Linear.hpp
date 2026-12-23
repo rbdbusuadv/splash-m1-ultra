@@ -478,6 +478,10 @@ struct Int8PathsTaken final {
 // KernelCalibration, the runtime's Int8Activations (KernelSelection.cpp),
 // which ExecutionPlans also gives its attention plans, and the work they
 // compute.
+// Optional CPU share of Glimmer FFN and query projections. Measured in
+// columns so that both sides retain the complete dot product.
+[[nodiscard]] uint32_t museCpuColumns(uint32_t k, uint32_t n, uint32_t rows);
+
 class Linear final {
 public:
   // `taken`, where given, records the int8 paths its plans select.

@@ -277,6 +277,8 @@ private:
   std::array<Dispatch, SPLASH_MAXIMUM_BATCH_WIDTH> dispatches_{};
   uint32_t dispatchCount_ = 0;
   uint32_t sparseParts_ = 1;
+  // Independent groups per logical register-tile part.
+  uint32_t groupsPerPart_ = 1;
   std::string splitPipeline_;
   std::string locatedSplitPipeline_;
   std::string reducePipeline_;

@@ -338,7 +338,8 @@ public:
   // (sparse plans) when `blocks` has them: lane l's tiles from list
   // blocks.list + l x laneLists on, by default the lists of its tiles.
   void addGraph(metal::CommandGraph &graph, const ops::AttentionPlan &attention,
-                const ops::AttentionBlocks &blocks = {}, uint32_t laneLists = 0) const {
+                const ops::AttentionBlocks &blocks = {}, uint32_t laneLists = 0,
+                const metal::MetalBuffer &tree = {}) const {
     const auto chunks = sequences();
     const std::span<const kv::ChunkedPrefillParams> lanes = std::span(chunks).first(plan_.lanes);
     std::array<ops::AttentionHistory, AttentionFixturePlan::kMaximumLanes> histories{};
@@ -346,9 +347,11 @@ public:
       histories[lane] = {layer_, tables_[lane], blocks};
       if (blocks.stride) histories[lane].blocks.list += lane * (laneLists ? laneLists : kv::attentionTiles(plan_.rows));
     }
+    ops::AttentionRows layout = rows();
+    layout.tree = tree;
     (void)ops::PagedAttention::addAttention(graph, attention, buffer(Tensor::Queries), buffer(Tensor::Partials),
                                             buffer(Tensor::Statistics), lanes, std::span(histories).first(plan_.lanes),
-                                            rows(), {buffer(Tensor::Packed), buffer(Tensor::Output)},
+                                            layout, {buffer(Tensor::Packed), buffer(Tensor::Output)},
                                             sinks(attention.sinks));
   }
 

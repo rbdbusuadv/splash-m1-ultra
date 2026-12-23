@@ -341,7 +341,10 @@ struct DispatchDraftCaptureSpan final {
 };
 
 struct DispatchDraftCapturePlan final {
-  std::array<DispatchDraftCaptureSpan, 2> values{};
+  // A window-sized piece intersects at most two spans.
+  static constexpr uint32_t capacity =
+      2 * ((SPLASH_PREFILL_TOKEN_BUDGET + SPLASH_DRAFT_SLIDING_WINDOW - 1) / SPLASH_DRAFT_SLIDING_WINDOW);
+  std::array<DispatchDraftCaptureSpan, capacity> values{};
   uint32_t count = 0;
 
   [[nodiscard]] uint32_t size() const noexcept { return count; }

@@ -8,6 +8,8 @@
 #include "ops/Lora.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include <array>
 #include <stdexcept>
 #include <string>
@@ -364,6 +366,16 @@ LinearPlan Linear::plan(const Projection &p, uint32_t rows, LinearEpilogue epilo
   return sub(chunk, rows);
 }
 
+uint32_t museCpuColumns(uint32_t k, uint32_t n, uint32_t rows) {
+  if (rows != 2048) return 0;
+  const char *flag = std::getenv("SPLASH_MUSE_ACCELERATE");
+  if (!flag || std::string_view(flag) != "1") return 0;
+  if (k == 6656 && n == 19968) return 3072;
+  if (k == 19968 && n == 6656) return 1280;
+  if (k == 6656 && n == 8704) return 1280;
+  return 0;
+}
+
 LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) const {
   if (!rows || rows > SPLASH_PREFILL_TOKEN_BUDGET) throw std::invalid_argument("invalid linear scratch rows");
   if (shape.trellis) {
@@ -418,6 +430,41 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
     bound.include(LinearPlan(most, selectProjection(calibration_, int8Activations_, step_,
                                                     selectedWorkload(most, shape.planOutputs), unitFormats(shape)))
                       .scratchSize());
+  }
+  // On the 48-core Apple7 path, the same transient buffer can hold a single
+  // expanded Glimmer projection and its widened inputs. Each projection
+  // consumes it before the next one overwrites it. Only size the arena for
+  // the two large FFN shapes, never the vocabulary head.
+  if (mma() && calibration_.cores == 48 && step_ == StepKind::Prefill && rows >= 1024 &&
+      !shape.float32Output && !shape.rotated && shape.weightBits16 == 72 &&
+      ((shape.inputSize == 6656 && shape.outputSize == 19968) ||
+       (shape.inputSize == 19968 && shape.outputSize == 6656))) {
+    const uint64_t k = shape.inputSize, n = shape.outputSize;
+    const uint64_t side = museCpuColumns(shape.inputSize, shape.outputSize, rows);
+    // GPU: half weights and float input. CPU: both operands and result
+    // in float, in disjoint shared ranges, for one projection at a time.
+    const uint64_t gpu = k * ((n - side) * sizeof(uint16_t) + rows * sizeof(float));
+    const uint64_t cpu = side ? (k * (side + rows) + side * rows) * sizeof(float) : 0;
+    bound.partials = std::max(bound.partials, gpu + cpu);
+  }
+  // The same scratch serves one Qwen Q8_0 projection at a time. Exclude
+  // the vocabulary projection and leave small shapes on the standard path.
+  if (mma() && calibration_.cores == 48 && step_ == StepKind::Prefill && rows >= 1024 &&
+      (((shape.inputSize == 2048 || shape.inputSize == 4096) &&
+        shape.outputSize >= 2048 && shape.outputSize <= 16384) ||
+       (shape.inputSize == 256 && shape.outputSize == 8192)) && !shape.float32Output) {
+    const uint64_t bytes = uint64_t{shape.inputSize} *
+                           (shape.outputSize * sizeof(uint16_t) + rows * sizeof(float));
+    bound.partials = std::max(bound.partials, bytes);
+  }
+  // Four ordered partitions of the 8192 -> 256 prefill projection.
+  // At 4096 rows, packed input, unpacked weights and FP32 partials take
+  // 84 MiB. The 4096 -> 2048 projection already reserves 80 MiB.
+  if (mma() && calibration_.cores == 48 && step_ == StepKind::Prefill && rows > 2048 &&
+      shape.inputSize == 8192 && shape.outputSize == 256 && !shape.float32Output) {
+    const uint64_t packed = uint64_t{8192} * (rows + uint64_t{256}) * sizeof(uint16_t);
+    const uint64_t sums = uint64_t{4} * rows * 256 * sizeof(float);
+    bound.partials = std::max(bound.partials, packed + sums);
   }
   bound.include(prefillSplitScratchSize(shape, rows));
   return bound;

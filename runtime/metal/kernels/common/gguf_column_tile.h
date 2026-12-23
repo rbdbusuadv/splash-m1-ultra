@@ -58,7 +58,7 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
         v[4 + c] = half4(tl[b.z], tl[b.w]);
       }
     } else {
-      dequant32_chunks<F>(w, m, ushort(g % F::MetaGroups), tl,
+      dequant32_chunks<F, false, Fp4Raw>(w, m, ushort(g % F::MetaGroups), tl,
                           [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
                             v[c] = lo;
                             v[4 + c] = hi;

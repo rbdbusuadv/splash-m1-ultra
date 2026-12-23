@@ -47,6 +47,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -1794,8 +1795,8 @@ void sixteenSimdgroups(MetalBackend &backend, const GdnShape &shape, bool float3
   const uint32_t width = shape.valueHeads * shape.headDimension;
   Random random(0x5E1E + shape.valueHeads + lanes + cap + float32 + 2 * (format == GdnStateFormat::BFloat16));
   Fixture eight(backend, shape, lanes, float32), sixteen(backend, shape, lanes, float32);
-  const PreparedTables eightTables(backend, LinearInput::Table16, width, lanes),
-      sixteenTables(backend, LinearInput::Table16, width, lanes);
+  const auto table = layout == LinearInput::Plain ? LinearInput::Table16 : layout;
+  const PreparedTables eightTables(backend, table, width, lanes), sixteenTables(backend, table, width, lanes);
   for (Fixture *fixture : {&eight, &sixteen})
     if (format == GdnStateFormat::BFloat16) narrowCells(*fixture, cell);
   std::array<uint32_t, kMaxLanes> accepted{};
@@ -1803,8 +1804,11 @@ void sixteenSimdgroups(MetalBackend &backend, const GdnShape &shape, bool float3
     const std::string where = what + " step " + std::to_string(step);
     std::array<BlockTree, kMaxLanes> trees;
     for (uint32_t lane = 0; lane < lanes; ++lane) {
-      const auto rows = 1 + std::min(cap - 1, static_cast<uint32_t>((random.unit() + 1.0F) * 0.5F * cap));
-      trees[lane] = randomTree(random, rows, lane % 2 ? 1 : 3);
+      // Run a full eight-row tree, a chain and another tree with the chain
+      // retained on the 48-core Apple7 comparison.
+      const bool full = layout == LinearInput::Table16F;
+      const auto rows = full ? cap : 1 + std::min(cap - 1, static_cast<uint32_t>((random.unit() + 1.0F) * 0.5F * cap));
+      trees[lane] = randomTree(random, rows, (full ? step : lane) % 2 ? 1 : 3);
       for (Fixture *fixture : {&eight, &sixteen}) {
         GdnDecodeBlock &block = fixture->blocks[lane];
         block.rows = rows;
@@ -1839,7 +1843,7 @@ void sixteenSimdgroups(MetalBackend &backend, const GdnShape &shape, bool float3
                   !std::memcmp(eightTables.sums.contents(), sixteenTables.sums.contents(), eightTables.sumsSize),
               where + ": table differs");
     for (uint32_t lane = 0; lane < lanes; ++lane)
-      accepted[lane] = trees[lane].ancestors(
+      accepted[lane] = trees[lane].ancestors(layout == LinearInput::Table16F ? cap - 1 :
           std::min(trees[lane].rows() - 1, static_cast<uint32_t>((random.unit() + 1.0F) * 0.5F * trees[lane].rows())));
     for (Fixture *fixture : {&eight, &sixteen}) {
       std::swap(fixture->current, fixture->next);
@@ -2239,9 +2243,17 @@ void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, b
 
 int main(int argc, char **argv) {
   try {
-    if (argc != 2)
-      throw std::invalid_argument("usage: gdn-decode METALLIB");
+    const bool qwen4 = argc == 3 && std::string_view(argv[2]) == "--qwen4-table16f";
+    if (argc != 2 && !qwen4)
+      throw std::invalid_argument("usage: gdn-decode METALLIB [--qwen4-table16f]");
     MetalBackend backend(argv[1]);
+    if (qwen4) {
+      const GdnShape vh32{16, 32, 128, 8192, 12544, true};
+      sixteenSimdgroups(backend, vh32, true, GdnStateFormat::Float32, LinearInput::Table16F, 1,
+                        SPLASH_GDN_NARROW_ROWS);
+      std::cout << "Qwen4 Table16F tree, chain and folded state: PASS\n";
+      return 0;
+    }
     rejectsInvalid(backend);
     for (const GdnShape &shape : kShapes)
       for (const uint32_t lanes : {1U, kMaxLanes})
@@ -2302,7 +2314,7 @@ int main(int argc, char **argv) {
         narrowKernelsFoldPathsPastTheirRows(backend, shape, format);
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape)) chainHalves(backend, shape, float32);
-    // Apple7/8 never take sixteen simdgroups (kApple7Gdn), and the pipeline's thread limit there can be under 512.
+    // Apple7/8 keep eight on Plain and Table16. Their thread limit here can be under 512.
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape))
         for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})

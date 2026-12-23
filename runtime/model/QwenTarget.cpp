@@ -1,5 +1,6 @@
 #include "model/QwenTarget.hpp"
 
+#include "metal/abi/GDN.h"
 #include "model/Flint.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
@@ -12,6 +13,7 @@
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -270,13 +272,24 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
       mixer.outputProjection, step.rows, output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None);
   ops::PreparedInput hidden;
   if (const QwenTargetDecodeBuffers *d = step.decode) {
+    // The only Table16F _sg16 variant is Qwen4-35B's narrow kernel with
+    // fp32 norm and state. A longer retained path also needs the wide
+    // kernel even when the new verification step itself holds eight rows.
+    const auto &device = backend_.capabilities();
+    const bool ultraGdn = device.appleGpuFamily == 7 && device.gpuCoreCount == 48 &&
+                          device.maxThreadgroupWidth >= 512 && d->step.lanes == 1 &&
+                          d->step.laneCap == SPLASH_GDN_NARROW_ROWS && step.rows == SPLASH_GDN_NARROW_ROWS &&
+                          uint32_t(std::popcount(d->gdnTapeLanes[0].pendingPath)) <= SPLASH_GDN_NARROW_ROWS &&
+                          geometry_.gdnShape() == ops::GdnShape{16, 32, 128, 8192, 12544, true} &&
+                          outputPlan.input() == ops::LinearInput::Table16F && mixer.mixerNorm.float32 &&
+                          geometry_.stateLayout.format == ops::GdnStateFormat::Float32;
     hidden = ops::GDN::addDecode(
         step.graph,
         {b.gdnPacked, mixer.convolutionWeights, d->currentGdnStates, d->nextGdnStates, d->gdnTape,
          std::span(d->gdnTapeLanes).first(d->step.lanes), b.laneRows, step.rows, d->step.laneCap, mixer.decay,
          mixer.timeBias, mixer.mixerNorm, b.gdnHidden, d->tree, b.linearScratch},
         geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input(),
-        operators_.gdnDecodeSimdgroups(geometry_.gdnShape(), d->step.lanes));
+        ultraGdn ? 16 : operators_.gdnDecodeSimdgroups(geometry_.gdnShape(), d->step.lanes));
   } else {
     for (const QwenTargetPrefillSequence &sequence : step.sequences) {
       const auto u16 = [&](const metal::MetalBuffer &buffer, uint32_t width) {
@@ -323,10 +336,6 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const ops::AttentionVariant variant = geometry_.attentionVariant(layer);
   if (!blocks.empty() && blocks.size() != step.sequences.size())
     throw std::invalid_argument("Qwen attention blocks do not match its sequences");
-  // A layer that outputs its read rows alone adds its output to their
-  // residual rows, which it gathers.
-  if (!step.readRows.empty() && !output.residual)
-    throw std::logic_error("a Qwen prefill layer that outputs its read rows alone has no residual rows");
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows{b.laneRows, step.rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
   const std::span<const metal::MetalBuffer> pageTables =
@@ -387,10 +396,10 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
        b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
       mixer.sinks);
-  // The read rows' residual rows, gathered into the normalized rows the
-  // input projection has read.
+  // Gather the residual only for a fused residual projection. A sandwich
+  // norm layer adds its residual separately after the projection.
   metal::MetalBuffer residual = std::move(output.residual);
-  if (lastRows) {
+  if (lastRows && residual) {
     for (uint32_t row = 0; row < step.readRows.size(); ++row)
       ops::RowCopy::add(step.graph, residual, {step.readRows[row], geometry_.hiddenSize, 0}, b.normalized,
                         {row, geometry_.hiddenSize, 0}, 1, geometry_.hiddenSize);
