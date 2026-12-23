@@ -4,6 +4,8 @@ A community fork of [Paperniuk's M1/M2 port](https://github.com/paperniuk/splash
 
 ## Performance enhancements
 
+### Qwen4 Unbound oQ45
+
 On a 131,072-token input, the tuned build reached **1,318 prefill tokens/s** and **133 generated tokens/s**. The same request finished **10.17 seconds sooner** than with Splash 1.8.2-m1. Peak engine memory increased by 0.58 GiB.
 
 | Qwen4-35B-A3B Unbound oQ45 | 1.8.2-m1 | M1 Ultra build | Change |
@@ -25,6 +27,20 @@ Run `python3 dev/benchmarks/qwen4_128k.py` to verify the exact synthetic input o
 - Process up to 4,096 target rows per prefill chunk while preserving DFlash2's 2,048-token window. Split capture work at draft boundaries.
 - Use a 16-SIMD-group Gated DeltaNet path on eligible single-lane, 48-core verification steps. Other shapes retain the existing path.
 - Optimise selected Q4_K expert and Q8_0 projection kernels for GGUF models. The Unbound comparison above uses MLX affine weights, so it does not measure GGUF-specific gains.
+
+### Muse Glimmer 1.5 30B Q4_K
+
+At 128K, Splash v6 processed **217.56 input tokens/s** and generated **55.86 tokens/s**. The request finished in **604.79 seconds**, about 6 minutes 23 seconds faster than the original llama.cpp run. Each engine ran once at this length. Splash used BF16 KV with DFlash, while llama.cpp used F16 KV without DFlash.
+
+| Input | Splash build | Runs | Prefill tokens/s | Generated tokens/s | Wall time | Peak engine memory |
+|---|---|---:|---:|---:|---:|---:|
+| 8K | PR #186 | 3 | 220.02 | 71.41 | 39.07 s | 17.83 GiB |
+| 8K | First tuning | 3 | 230.61 | 71.44 | 37.35 s | 17.83 GiB |
+| 16K | First tuning | 3 | 225.48 | 70.19 | 74.50 s | 18.09 GiB |
+| 16K | v6 | 6 | 290.29 | 70.34 | 58.27 s | 18.73 GiB |
+| 128K | v6 | 1 | 217.56 | 55.86 | 604.79 s | 19.40 GiB |
+
+These historical builds are preserved on `benchmarks/muse-1.5`. The 16K result includes both sessions and the slow first run. Each row reports the median when more than one run was available. [See all measurements and build revisions](docs/muse-1.5.md) or run `python3 dev/benchmarks/muse_station.py` to verify all three [synthetic inputs](dev/benchmarks/muse_station.py) offline.
 
 ### Build and branches
 

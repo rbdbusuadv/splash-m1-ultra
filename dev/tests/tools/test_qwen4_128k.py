@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from dev.benchmarks import qwen4_128k as bench
+from dev.benchmarks import station_client as client
 
 
 class StationBenchmarkTests(unittest.TestCase):
@@ -19,20 +20,20 @@ class StationBenchmarkTests(unittest.TestCase):
         self.assertEqual(ids[-26:], bench.INSTRUCTION_IDS)
 
     def test_offline_is_default(self):
-        with patch.object(bench, "call") as call, patch("sys.argv", ["bench"]), patch("builtins.print"):
+        with patch.object(client, "call") as call, patch("sys.argv", ["bench"]), patch("builtins.print"):
             bench.main()
             call.assert_not_called()
 
     def test_fresh_salts_and_separate_follow_up(self):
         sent = []
 
-        def capture(url, request, warm):
+        def capture(url, request, warm, validate, model):
             sent.append((request.copy(), warm))
             return {}
 
         with patch.object(bench, "check_settings"), patch.object(
-            bench, "call", return_value={"cache": {"prompt_tokens": 0}}
-        ), patch.object(bench, "measure", capture), patch("builtins.print"), patch(
+            client, "call", return_value={"cache": {"prompt_tokens": 0}}
+        ), patch.object(client, "measure", capture), patch("builtins.print"), patch(
             "sys.argv", ["bench", "--run", "test", "--follow-up"]
         ):
             bench.main()
@@ -49,12 +50,12 @@ class StationBenchmarkTests(unittest.TestCase):
 
     def test_reused_prompt_is_refused(self):
         with patch.object(bench, "check_settings"), patch.object(
-            bench, "call", return_value={"cache": {"prompt_tokens": 131072}}
-        ), patch.object(bench, "measure") as measure, patch("sys.argv", ["bench", "--run", "test"]):
+            client, "call", return_value={"cache": {"prompt_tokens": 131072}}
+        ), patch.object(client, "measure") as measure, patch("sys.argv", ["bench", "--run", "test"]):
             with self.assertRaisesRegex(ValueError, "fresh benchmark"):
                 bench.main()
             measure.assert_not_called()
 
     def test_no_remote_requests(self):
         with self.assertRaises(ValueError):
-            bench.connection("http://example.invalid:1234")
+            client.connection("http://example.invalid:1234")

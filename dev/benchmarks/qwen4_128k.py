@@ -3,13 +3,9 @@
 import argparse
 import hashlib
 import http.client
-import ipaddress
 import json
-import os
 import secrets
 import sys
-import time
-import urllib.parse
 
 MODEL = "kelvincht/Qwen4-35B-A3B-Unbound-oQ45-Splash"
 PROMPT_SIZE = 131_072
@@ -65,34 +61,6 @@ def prompt():
     return raw, ids, encoded
 
 
-def connection(url):
-    server = urllib.parse.urlsplit(url)
-    require(
-        server.scheme == "http" and server.hostname and server.port
-        and ipaddress.ip_address(server.hostname).is_loopback
-        and "@" not in server.netloc
-        and server.path in ("", "/") and not server.query and not server.fragment,
-        "Use an isolated local HTTP origin with a numeric loopback address and explicit port",
-    )
-    return http.client.HTTPConnection(server.hostname, server.port, timeout=720)
-
-
-def call(url, path, payload=None):
-    conn = connection(url)
-    headers = {"Content-Type": "application/json"}
-    key = os.environ.get("SPLASH_BENCH_KEY")
-    if key:
-        headers["Authorization"] = "Bearer " + key
-    try:
-        body = None if payload is None else json.dumps(payload).encode()
-        conn.request("GET" if body is None else "POST", path, body, headers)
-        reply = conn.getresponse()
-        require(reply.status == 200, f"{path} returned HTTP {reply.status}")
-        return json.load(reply)
-    finally:
-        conn.close()
-
-
 def check_settings(state):
     require(state["ready"], "Wait until the model is ready")
     plan = state["memory_plan"]
@@ -112,40 +80,12 @@ def check_settings(state):
             "Discard this trial due to thermal or memory pressure")
 
 
-def measure(url, payload, warm):
-    start = time.monotonic()
-    reply = call(url, "/v1/completions", payload)
-    wall = time.monotonic() - start
-    state = call(url, "/status")
-    check_settings(state)
-    usage, timings, metrics = reply["usage"], reply["timings"], reply["metrics"]
-    details = usage["prompt_tokens_details"]
-    count = len(payload["prompt"])
-    require(usage["prompt_tokens"] == timings["prompt_n"] == count, "Unexpected input count")
-    require(usage["completion_tokens"] == timings["predicted_n"] == OUTPUT_SIZE,
-            "Unexpected output count")
-    cached = details["cached_tokens"]
-    require(reply["choices"][0]["finish_reason"] == "length", "Unexpected stop reason")
-    require(cached == timings["cache_n"] == metrics["cache"]["matched_tokens"],
-            "Inconsistent cache accounting")
-    if warm:
-        require(cached > 0 and details["state_source"] == "memory", "Expected memory reuse")
+def client():
+    if __package__:
+        from . import station_client
     else:
-        require(cached == details["prefix_tokens"] == metrics["cache"]["deduplicated_tokens"] == 0
-                and metrics["cache"]["status"] == "miss", "Discard this trial due to cache reuse")
-    spec = metrics["speculation"]
-    require(spec["drafted_tokens"] > 0, "Expected speculative decoding")
-    return {
-        "trial": "cached follow-up" if warm else "cold",
-        "model": MODEL, "gpu_cores": state["memory_plan"]["device"]["gpu_core_count"],
-        "input_tokens": count, "output_tokens": OUTPUT_SIZE, "cached_tokens": cached,
-        "prefill_tps": timings["prompt_per_second"], "generation_tps": timings["predicted_per_second"],
-        "ttft_ms": metrics["request_latency"]["ttft_ms"], "wall_s": wall,
-        "peak_gib": state["memory_actual"]["peak_bytes"] / (2**30),
-        "accepted": spec["accepted_draft_tokens"], "proposed": spec["drafted_tokens"],
-        "cycles": spec["cycles"],
-        "output_sha256": hashlib.sha256(reply["choices"][0]["text"].encode()).hexdigest(),
-    }
+        import station_client
+    return station_client
 
 
 def main():
@@ -163,15 +103,15 @@ def main():
     if args.text or args.ids:
         sys.stdout.buffer.write(text if args.text else encoded)
     elif args.run:
-        state = call(args.run, "/status")
+        state = client().call(args.run, "/status")
         check_settings(state)
         require(state["cache"]["prompt_tokens"] == 0, "Start a fresh benchmark instance")
         payload = dict(model=args.model, prompt=ids, max_tokens=OUTPUT_SIZE,
                        temperature=0, ignore_eos=True, cache_salt=secrets.token_hex(16))
-        print(json.dumps(measure(args.run, payload, False)), flush=True)
+        print(json.dumps(client().measure(args.run, payload, False, check_settings, MODEL)), flush=True)
         if args.follow_up:
             payload["prompt"] = ids + FOLLOW_IDS
-            print(json.dumps(measure(args.run, payload, True)))
+            print(json.dumps(client().measure(args.run, payload, True, check_settings, MODEL)))
     else:
         print(f"Verified {len(ids):,} input tokens. SHA-256 of the JSON token array {IDS_SHA256}")
 
