@@ -371,7 +371,8 @@ uint32_t museCpuColumns(uint32_t k, uint32_t n, uint32_t rows) {
   const char *flag = std::getenv("SPLASH_MUSE_ACCELERATE");
   if (!flag || std::string_view(flag) != "1") return 0;
   if (k == 6656 && n == 19968) return 3072;
-  if (k == 19968 && n == 6656) return 1024;
+  if (k == 19968 && n == 6656) return 1280;
+  if (k == 6656 && n == 8704) return 1280;
   return 0;
 }
 

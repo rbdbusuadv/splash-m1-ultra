@@ -674,8 +674,12 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
         graph.add(std::string("gguf_q4k_prepared_") + epilogue, std::move(packed), params,
                   {rowTiles * 4, columns / 256, 1}, {kMmaPrefillThreads, 1, 1});
       };
-      const uint32_t side = s.outputSize == n && !s.columnOffset ? museCpuColumns(k, n, w.rows) : 0;
-      const uint32_t columns = n - side;
+      // The first segment of the attention projection holds the gated
+      // queries. Preserve the stride of the full QKV output, and leave
+      // the two 256-column K and V segments to Metal.
+      const bool eligible = n == 8704 ? s.outputSize == 8192 : s.outputSize == n;
+      const uint32_t side = eligible && !s.columnOffset ? museCpuColumns(k, n, w.rows) : 0;
+      const uint32_t columns = s.outputSize - side;
       const uint64_t sideBegin = uint64_t{k} * columns * sizeof(uint16_t) + inputBytes;
       const uint64_t matrixBytes = uint64_t{k} * side * sizeof(float);
       const uint64_t resultBytes = uint64_t{w.rows} * side * sizeof(float);

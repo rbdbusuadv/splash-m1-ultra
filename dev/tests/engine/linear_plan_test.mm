@@ -2347,10 +2347,32 @@ void ultraCpuShare(metal::MetalBackend &backend) {
   const char *flag = std::getenv("SPLASH_MUSE_ACCELERATE");
   const bool enabled = flag && std::string_view(flag) == "1";
   require(!museCpuColumns(6656, 8192, rows) && !museCpuColumns(6656, 19968, 1024),
-          "only full FFN chunks can use the CPU path");
+          "only full supported chunks can use the CPU path");
+  {
+    constexpr uint32_t k = 6656, n = 8704, q = 8192;
+    const Projection projection(n, k, BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, q, k),
+                                                   segmentPlanes(backend, GGUF_FMT_Q4K, 256, k, q),
+                                                   segmentPlanes(backend, GGUF_FMT_Q4K, 256, k, q + 256)}});
+    const auto plan = Linear::plan({{n, k}, rows, LinearEpilogue::None},
+                                   {.tile = LinearTile::GgufPrefill, .mmaPrefill = true}, FloatOutput::BFloat16);
+    const LinearBuffers buffers{.input = test::sharedBuffer(backend, uint64_t{rows} * k * 2),
+                                .output = test::sharedBuffer(backend, uint64_t{rows} * n * 2),
+                                .scratch = {.partials = test::sharedBuffer(backend, 300ull << 20)}};
+    metal::CommandGraph graph;
+    (void)ultra.add(graph, buffers, projection, plan);
+    const auto command = graph.command();
+    require(command.events.size() == unsigned(enabled) && command.dispatches.size() == (enabled ? 12 : 9),
+            "only Q segment uses a CPU share");
+    if (enabled) {
+      const auto &ops = command.dispatches;
+      require(ops[4].threadgroups.y == (q - 1280) / 256 && ops[5].threadgroups.x == 10 &&
+                  ops[8].threadgroups.y == 1 && ops[11].threadgroups.y == 1,
+              "hybrid Q must leave K and V intact");
+    }
+  }
   for (const uint32_t k : {6656u, 19968u}) {
     const uint32_t n = k == 6656 ? 19968 : 6656;
-    const uint32_t side = k == 6656 ? 3072 : 1024;
+    const uint32_t side = k == 6656 ? 3072 : 1280;
     require(museCpuColumns(k, n, rows) == (enabled ? side : 0), "M1 Ultra CPU width selection");
     if (!enabled) continue;
     const Projection projection(n, k, BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, n, k)}});
