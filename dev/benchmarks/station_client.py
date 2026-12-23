@@ -44,7 +44,7 @@ def call(url, path, payload=None):
         conn.close()
 
 
-def measure(url, payload, warm, validate, model):
+def measure(url, payload, warm, validate, model, *, speculative=True):
     start = time.monotonic()
     reply = call(url, "/v1/completions", payload)
     wall = time.monotonic() - start
@@ -65,11 +65,20 @@ def measure(url, payload, warm, validate, model):
     else:
         require(cached == details["prefix_tokens"] == metrics["cache"]["deduplicated_tokens"] == 0
                 and metrics["cache"]["status"] == "miss", "Discard this trial due to cache reuse")
-    spec = metrics["speculation"]
-    require(spec["drafted_tokens"] > 0, "Expected speculative decoding")
+    if speculative:
+        spec = metrics["speculation"]
+        require(spec["drafted_tokens"] > 0, "Expected speculative decoding")
+        cores = state["memory_plan"]["device"]["gpu_core_count"]
+    else:
+        require(not metrics.get("speculation") and not timings.get("draft_n"),
+                "Expected direct decoding")
+        spec = dict(drafted_tokens=0, accepted_draft_tokens=0, cycles=0)
+        # The single-sequence Nano engine omits the memory plan from /status.
+        plan = state.get("memory_plan") or {}
+        cores = plan.get("device", {}).get("gpu_core_count")
     return {
         "trial": "cached follow-up" if warm else "cold",
-        "model": model, "gpu_cores": state["memory_plan"]["device"]["gpu_core_count"],
+        "model": model, "gpu_cores": cores,
         "input_tokens": count, "output_tokens": OUTPUT_SIZE, "cached_tokens": cached,
         "prefill_tps": timings["prompt_per_second"], "generation_tps": timings["predicted_per_second"],
         "ttft_ms": metrics["request_latency"]["ttft_ms"], "wall_s": wall,

@@ -16,10 +16,13 @@ Wall time includes the request and response, excluding model load and warm-up. C
 | Qwen4-35B-A3B Unbound oQ45 | **M1 Ultra** | 2 | **1,318.09** | **133.05** | **100.45 s** | 25.27 GiB |
 | Muse Glimmer 1.5 30B Q4_K | llama.cpp Metal | 1 | 133.77 | 15.39 | 988.18 s | Unrecorded |
 | Muse Glimmer 1.5 30B Q4_K | **Splash v6** | 1 | **217.56** | **55.86** | **604.79 s** | 19.40 GiB |
+| Mistral 5 Nano 95B-A7B Unbound MXFP4_MOE | **Splash M1 Nano** | 1 | **763.81** | **45.28** | **174.48 s** | 50.47 GiB |
 
 **[Qwen4 at 128K](docs/m1-ultra.md)** finished 10.17 seconds sooner. Median prefill improved 10.06% and generation improved 17.02%. Time to first token fell from 109.45 to 99.44 seconds. Peak engine memory rose by 0.58 GiB. The second pair reversed the run order. All four answers matched byte for byte.
 
 **[Muse Glimmer 1.5 at 128K](docs/muse-1.5.md)** finished 6 minutes 23 seconds sooner. Prefill throughput rose 62.64%. Each engine ran once. Splash used BF16 KV with DFlash and llama.cpp used F16 KV without DFlash. These measurements compare the complete configurations.
+
+**[Mistral 5 Nano Unbound at 128K](docs/mistral-5-nano.md)** returned its first token in 171.61 seconds using direct decoding without a draft model. This branch includes the Nano benchmark client. Repeating the run requires a separate Nano-compatible build.
 
 ### Reproduce the 128K inputs
 
@@ -28,9 +31,10 @@ Verify the exact synthetic inputs offline with Python 3.10 or newer. Add `--text
 ```sh
 python3 dev/benchmarks/qwen4_128k.py
 python3 dev/benchmarks/muse_station.py --size 128
+python3 dev/benchmarks/nano_station.py
 ```
 
-[Qwen4 setup and timings](docs/m1-ultra.md#reproduce-the-128k-input) · [Muse v6 build and timings](docs/muse-1.5.md#reproduce-the-128k-run)
+[Qwen4 setup and timings](docs/m1-ultra.md#reproduce-the-128k-input) · [Muse v6 build and timings](docs/muse-1.5.md#reproduce-the-128k-run) · [Nano setup and timings](docs/mistral-5-nano.md#reproduce-the-128k-run)
 
 ### What changed
 
