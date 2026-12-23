@@ -168,12 +168,12 @@ inline bool sees(uint token, uint limit, uint start, bool in_tree, uint anchor, 
 // HeadDim 128 (Flint's layouts) halves the QK blocks and O^T tiles; Window, as
 // the MPP tile's, attends a row at position p only the keys p - Window to p.
 template <uint KVHeads, uint QueryHeadsPerKVHead, typename CacheElement, uint Rows = 8,
-          uint HeadDim = SPLASH_KV_HEAD_DIMENSION, uint Window = 0>
+          uint HeadDim = SPLASH_KV_HEAD_DIMENSION, uint Window = 0, bool Wide = false>
 __attribute__((always_inline)) inline void tile(
     device const bfloat *tile_queries, device const SplashKvPage *page_table,
     SplashKvLayer kv, uint kv_head, uint committed_tokens, uint active_rows, uint splits,
     uint split, device float *partials, device float *statistics, ulong slot,
-    SplashAttentionTree tree, uint sg, uint lane, threadgroup uint *query_stage) {
+    SplashAttentionTree tree, uint sg, uint lane, threadgroup metal::conditional_t<Wide, float2, uint> *queries) {
   constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
   // quant_e4m3_pair yields x / 256. Restore this power of two once per
   // dot product before softmax and once per output partial after the
@@ -220,8 +220,14 @@ __attribute__((always_inline)) inline void tile(
   // Q^T fragments for all D/4 QK steps, bfloat pairs (row, row + 1), staged
   // in this lane's own threadgroup words (step-major, so lanes never share a
   // bank) to keep them out of registers.
-  constexpr uint kQueryWords = 32 * (D / 8);
-  threadgroup uint *queries = query_stage + sg * kQueryWords;
+  // For long global histories a small threadgroup has room to widen
+  // the BF16 pair once and reuse it unchanged on every page.
+  const auto query_pair = [&](uint i) __attribute__((always_inline)) {
+    if constexpr (Wide)
+      return queries[i];
+    else
+      return bfloat_pair(queries[i]);
+  };
   {
     device const ushort *q0 =
         reinterpret_cast<device const ushort *>(tile_queries) + row * D;
@@ -231,7 +237,11 @@ __attribute__((always_inline)) inline void tile(
 #pragma unroll
       for (uint t = 0; t < 8; ++t) {
         const uint d = 64 * b + block_dimension(fm, t);
-        queries[(b * 8 + t) * 32 + lane] = uint(q0[d]) | (uint(q1[d]) << 16);
+        const uint pair = uint(q0[d]) | (uint(q1[d]) << 16);
+        if constexpr (Wide)
+          queries[(b * 8 + t) * 32 + lane] = bfloat_pair(pair);
+        else
+          queries[(b * 8 + t) * 32 + lane] = pair;
       }
   }
   // O^T tiles: dimension 8 d + fm of rows (row, row + 1).
@@ -276,7 +286,7 @@ __attribute__((always_inline)) inline void tile(
         run.load(keys + page_token(fm, s) * D + 64 * b + 8 * fn);
 #pragma unroll
         for (uint t = 0; t < 8; ++t)
-          mma(scores[s], run.step(t), bfloat_pair(queries[(b * 8 + t) * 32 + lane]));
+          mma(scores[s], run.step(t), query_pair((b * 8 + t) * 32 + lane));
       }
 
     // Online softmax, as splash_attention_page_softmax: key scale, then

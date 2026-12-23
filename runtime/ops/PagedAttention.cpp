@@ -266,14 +266,14 @@ AttentionWorkspace AttentionPlan::workspace() const noexcept {
 // the split (sparse_attention.metal).
 metal::DispatchSize AttentionPlan::splitGroups(const Dispatch &dispatch) const noexcept {
   if (sparse) return {uint64_t{layout.kvHeads} * sparseParts_ * dispatch.splits, dispatch.tiles, 1};
-  return {uint64_t{layout.kvHeads} * tileParts(queryHeads, layout), dispatch.tiles, dispatch.splits};
+  return {uint64_t{layout.kvHeads} * tileParts(queryHeads, layout) * groupsPerPart_, dispatch.tiles, dispatch.splits};
 }
 
 // The register tile runs one simdgroup per eight fused rows of a tile's part
 // (SPLASH_ATTENTION_TILE_PARTS): 32 x G / parts threads.
 metal::DispatchSize AttentionPlan::splitThreads() const noexcept {
   if (tile_ != AttentionTile::Register) return {metal::CommandGraph::kDefaultThreads, 1, 1};
-  return {uint64_t{32} * (queryHeads / layout.kvHeads) / tileParts(queryHeads, layout), 1, 1};
+  return {uint64_t{32} * (queryHeads / layout.kvHeads) / tileParts(queryHeads, layout) / groupsPerPart_, 1, 1};
 }
 
 metal::DispatchSize AttentionPlan::reduceGroups(const Dispatch &dispatch) const noexcept {
@@ -360,6 +360,15 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const std::string halves = verify ? "_halves" : "";
   plan.splitPipeline_ =
       kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" + halves : "_split") + sgf, suffix);
+  // On the 48-core Apple7 register path run two simdgroups at a
+  // time. Keep the original history partitions, slots and reduce.
+  if (tile == AttentionTile::Register && gpuCores == 48 && pieceWork && !sparse &&
+      layout.format == kv::Format::BFloat16 && queryHeads == 32 && layout.kvHeads == 2 &&
+      layout.headDimension == 128 && (variant.windowTokens == 0 || variant.windowTokens == 2047) &&
+      sequences.size() == 1 && sequences.front().chunk_tokens == kv::kChunkedPrefillMaximumRows) {
+    plan.groupsPerPart_ = 4;
+    plan.splitPipeline_ += "_small";
+  }
   if (sparse)
     plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located" + halves + sgf, kernel.suffix);
   plan.reducePipeline_ =
