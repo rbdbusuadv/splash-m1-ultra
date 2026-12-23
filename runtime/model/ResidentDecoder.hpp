@@ -22,6 +22,8 @@ public:
   static constexpr uint32_t maximumContext = NemoChonkModel::maximumContext;
   static constexpr uint32_t vocabulary = NemoChonkModel::vocabulary;
 
+  [[nodiscard]] static bool bf16KvRequested() noexcept { return NemoChonkModel::bf16KvRequested(); }
+  [[nodiscard]] bool bf16Kv() const noexcept { return model_.options().bf16Kv; }
   [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled) noexcept {
     return NemoChonkModel::requiredBytes(context, aneEnabled);
   }

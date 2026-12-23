@@ -65,6 +65,7 @@ struct NemoChonkOptions final {
   uint32_t aneDenseFfnBlocks = 3;  // Blocks of aneFfnBlockCols per Dense FFN layer (4608 ANE / 7680 GPU balanced)
   uint32_t aneSharedFfnBlocks = 1; // Blocks of aneFfnBlockCols per MoE Shared Expert layer (1536 ANE / 2560 GPU balanced)
   uint32_t aneMinRows = 256;       // Minimum prefill chunk rows to trigger ANE offload
+  bool bf16Kv = false;             // Store keys, values and index keys in BF16 without separate scales
 };
 
 struct NemoChonkStepStats final {
@@ -102,10 +103,12 @@ public:
   static constexpr uint32_t pageCount(uint32_t context) noexcept {
     return (context + SPLASH_SPECULATIVE_SCRATCH_TOKENS + kv::kPageTokens - 1) / kv::kPageTokens;
   }
-  static constexpr uint64_t pageBytes() noexcept {
+  static constexpr uint64_t pageBytes(bool bf16 = false) noexcept {
+    if (bf16) return 8ULL * kv::kPageTokens * (2ULL * 256u + 128u) * sizeof(uint16_t);
     // 8 DSA layers * kv::kPageTokens (32) * (2*(256+2) K/V + (128+1) IK) block-scaled FP8 E4M3 + UE8M0 scales.
     return 8ULL * kv::kPageTokens * (2ULL * (256u + 2u) + (128u + 1u));
   }
+  [[nodiscard]] static bool bf16KvRequested() noexcept;
   [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled) noexcept;
   [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled) noexcept;
   [[nodiscard]] static NemoChonkOptions optionsForServing(uint32_t context, bool aneEnabled) noexcept;
@@ -206,12 +209,12 @@ private:
   };
 
   struct DsaState final {
-    metal::MetalBuffer kCache;   // FP8 E4M3 [totalPositions, 256]
-    metal::MetalBuffer kScales;  // UE8M0    [totalPositions, 2]
-    metal::MetalBuffer vCache;   // FP8 E4M3 [totalPositions, 256]
-    metal::MetalBuffer vScales;  // UE8M0    [totalPositions, 2]
-    metal::MetalBuffer ikCache;  // FP8 E4M3 [totalPositions, 128]
-    metal::MetalBuffer ikScales; // UE8M0    [totalPositions]
+    metal::MetalBuffer kCache;   // FP8 or BF16 [totalPositions, 256]
+    metal::MetalBuffer kScales;  // FP8 only, UE8M0 [totalPositions, 2]
+    metal::MetalBuffer vCache;   // FP8 or BF16 [totalPositions, 256]
+    metal::MetalBuffer vScales;  // FP8 only, UE8M0 [totalPositions, 2]
+    metal::MetalBuffer ikCache;  // FP8 or BF16 [totalPositions, 128]
+    metal::MetalBuffer ikScales; // FP8 only, UE8M0 [totalPositions]
   };
 
   void loadWeights(const std::vector<std::filesystem::path> &ggufPaths);

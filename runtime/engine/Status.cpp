@@ -451,10 +451,10 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
   });
 }
 
-void writeKv(json::Writer &w, const CacheSnapshot &resources, const kv::Layout *layout) {
+void writeKv(json::Writer &w, const CacheSnapshot &resources, const kv::Layout *layout, bool residentKvBf16) {
   const KvPoolSnapshot &pool = resources.pool;
   w.object([&] {
-    w.field("format", layout ? kv::formatName(layout->format) : "fp8_e4m3");
+    w.field("format", layout ? kv::formatName(layout->format) : (residentKvBf16 ? "bf16" : "fp8_e4m3"));
     if (layout && layout->mixed())
       w.field("full_attention_format", "e4m3fn")
           .field("window_format", kv::formatName(layout->forAttention(true).format))
@@ -848,7 +848,8 @@ std::string runtimeStatusJson(const StatusSample &sample, const StatusStart *sta
       writeKvSpill(w.key("kv_spill"), *sample.kvSpill, plan->kvIndexPageBytes, core, resourceWait);
     }
     writeAneFfn(w.key("ane_ffn"), sample.aneFfn, executorTelemetry.aneFfnReruns);
-    writeKv(w.key("kv"), core.resources, start ? &start->cacheIdentity.kvLayout : nullptr);
+    writeKv(w.key("kv"), core.resources, start ? &start->cacheIdentity.kvLayout : nullptr,
+            sample.residentKvBf16);
     writeState(w.key("state"), core.resources, executorTelemetry);
     writeDisk(w.key("disk"), core, sample);
     writeCache(w.key("cache"), core);

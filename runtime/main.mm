@@ -338,7 +338,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const uint32_t context = core.maxContext ? core.maxContext : ResidentModel::autoContext(limit, aneEnabled);
   core.maxContext = context;
   core.maxImagePatches = 0;
-  logLine("Resident target: context " + std::to_string(context) + " tokens, Neural Engine " +
+  logLine("Resident target: context " + std::to_string(context) + " tokens, KV " +
+          (ResidentModel::bf16KvRequested() ? "bf16" : "fp8_e4m3") + ", Neural Engine " +
           (aneEnabled ? "on" : "off"));
 
   MemoryGovernor governor(backend, limit, EngineMemoryPolicy::hostAvailableReserveBytes(physical),
@@ -398,7 +399,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                               .memoryGovernor = governor.snapshot(),
                               .aneFfn = std::move(aneSnap),
                               .thermalState = queryThermalState(),
-                              .loopMaxTickMilliseconds = transport.maxTickMilliseconds()});
+                              .loopMaxTickMilliseconds = transport.maxTickMilliseconds(),
+                              .residentKvBf16 = target->bf16Kv()});
   });
 
   backend.beginServing();

@@ -232,10 +232,15 @@ private:
   WeightImages storage_;
 };
 
+bool NemoChonkModel::bf16KvRequested() noexcept {
+  const char *value = std::getenv("SPLASH_NANO_BF16_KV");
+  return value && std::string_view(value) == "1";
+}
+
 uint64_t NemoChonkModel::requiredBytes(uint32_t context, bool aneEnabled) noexcept {
   const uint64_t pages = pageCount(context);
   const uint64_t positions = pages * kv::kPageTokens;
-  const uint64_t kvBytes = pages * pageBytes();
+  const uint64_t kvBytes = pages * pageBytes(bf16KvRequested());
   const uint64_t scoreBytes = uint64_t{kScoreRows} * positions * sizeof(float);
   const uint64_t saving = streamTokenRows() ? kTokenTableBytes - kTokenStageReserve : 0;
   return (aneEnabled ? kBaseBytesAne : kBaseBytesGpu) - saving + kvBytes + scoreBytes;
@@ -253,6 +258,7 @@ uint32_t NemoChonkModel::autoContext(uint64_t budgetBytes, bool aneEnabled) noex
 
 NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEnabled) noexcept {
   NemoChonkOptions opts;
+  opts.bf16Kv = bf16KvRequested();
   opts.maxSeqLen = std::clamp(context, 1u, maximumContext);
   opts.maxChunkRows = defaultChunkRows;
   opts.aneMixer = aneEnabled && !envDisables("SPLASH_ANE_MIXER");
@@ -763,6 +769,14 @@ void NemoChonkModel::allocateStateAndScratch() {
   // Cached prefixes may outlive idle weight release. Keep their DSA pages
   // in resident state with the same lifetime as the engine KV extent.
   for (size_t i = 0; i < dsaStates_.size(); ++i) {
+    if (options_.bf16Kv) {
+      const uint64_t kvBytes = uint64_t{totalPositions_} * config_.headDim * sizeof(uint16_t);
+      dsaStates_[i].kCache = allocState(kvBytes, "nemochonk/dsa-k-cache-" + std::to_string(i));
+      dsaStates_[i].vCache = allocState(kvBytes, "nemochonk/dsa-v-cache-" + std::to_string(i));
+      dsaStates_[i].ikCache = allocState(uint64_t{totalPositions_} * config_.idxDim * sizeof(uint16_t),
+                                        "nemochonk/dsa-ik-cache-" + std::to_string(i));
+      continue;
+    }
     const uint64_t kvBlocks = config_.headDim / 128u;
     dsaStates_[i].kCache = allocState(uint64_t{totalPositions_} * config_.headDim,
                                    "nemochonk/dsa-k-cache-" + std::to_string(i));
@@ -1046,11 +1060,11 @@ void NemoChonkModel::copyPage(uint32_t from, uint32_t to) {
       std::memmove(base + size_t{to} * pageBytes, base + size_t{from} * pageBytes, pageBytes);
     };
     copyBuf(st.kCache);
-    copyBuf(st.kScales);
+    if (!options_.bf16Kv) copyBuf(st.kScales);
     copyBuf(st.vCache);
-    copyBuf(st.vScales);
+    if (!options_.bf16Kv) copyBuf(st.vScales);
     copyBuf(st.ikCache);
-    copyBuf(st.ikScales);
+    if (!options_.bf16Kv) copyBuf(st.ikScales);
   }
 }
 
@@ -1062,11 +1076,11 @@ void NemoChonkModel::clearPage(uint32_t page) {
       std::memset(static_cast<uint8_t *>(buf.contents()) + size_t{page} * pageBytes, 0, pageBytes);
     };
     zeroBuf(st.kCache);
-    zeroBuf(st.kScales);
+    if (!options_.bf16Kv) zeroBuf(st.kScales);
     zeroBuf(st.vCache);
-    zeroBuf(st.vScales);
+    if (!options_.bf16Kv) zeroBuf(st.vScales);
     zeroBuf(st.ikCache);
-    zeroBuf(st.ikScales);
+    if (!options_.bf16Kv) zeroBuf(st.ikScales);
   }
 }
 
@@ -1195,10 +1209,15 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
           addLinear(graph, normOut_, l.indexerK, dsaIkRaw_, rows, prep);
         }
 
-        ops::resident::addDsaWriteCache(
-            graph, dsaQkv_, dsaIkRaw_, l.idxKNormW, l.idxKNormB, st.kCache, st.kScales, st.vCache, st.vScales,
-            st.ikCache, st.ikScales, pageTableBuf_,
-            NemoDsaWriteParams{rows, position_, dsaQkvStride, config_.headDim, config_.idxDim, config_.lnEps});
+        const bool kvBf16 = options_.bf16Kv;
+        const NemoDsaWriteParams writeP{rows, position_, dsaQkvStride, config_.headDim, config_.idxDim, config_.lnEps};
+        if (kvBf16) {
+          ops::resident::addDsaWriteCacheBf16(graph, dsaQkv_, dsaIkRaw_, l.idxKNormW, l.idxKNormB, st.kCache,
+                                              st.vCache, st.ikCache, pageTableBuf_, writeP);
+        } else {
+          ops::resident::addDsaWriteCache(graph, dsaQkv_, dsaIkRaw_, l.idxKNormW, l.idxKNormB, st.kCache, st.kScales,
+                                          st.vCache, st.vScales, st.ikCache, st.ikScales, pageTableBuf_, writeP);
+        }
 
         if (kvLen > config_.idxTopK) {
           ops::resident::addLayerNorm(graph, normOut_, l.idxQNormW, l.idxQNormB, dsaIqIn_,
@@ -1222,8 +1241,13 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
                 backend_.view(dsaTopk_, uint64_t{rowOff} * topkRowBytes, uint64_t{subRows} * topkRowBytes);
             const NemoDsaIndexerParams idxP{subRows, position_ + rowOff, kvLen, config_.idxTopK, config_.idxHeads,
                                             config_.idxDim, totalPositions_, 8, weightScale};
-            ops::resident::addDsaIndexerChunk(graph, subIq, st.ikCache, st.ikScales, subIw, dsaScores_, pageTableBuf_,
-                                              dsaTopkScratch_, subTopk, idxP);
+            if (kvBf16) {
+              ops::resident::addDsaIndexerChunkBf16(graph, subIq, st.ikCache, subIw, dsaScores_, pageTableBuf_,
+                                                    dsaTopkScratch_, subTopk, idxP);
+            } else {
+              ops::resident::addDsaIndexerChunk(graph, subIq, st.ikCache, st.ikScales, subIw, dsaScores_, pageTableBuf_,
+                                                dsaTopkScratch_, subTopk, idxP);
+            }
           }
         }
 
@@ -1233,13 +1257,23 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
           const uint32_t splits = std::clamp((effKeys + 15u) / 16u, 1u, kMaxDecodeSplits);
           const NemoDsaMqaParams mqaP{rows, position_, kvLen, config_.idxTopK, config_.attnHeads,
                                       config_.headDim, dsaQkvStride, splits, attnScale};
-          ops::resident::addDsaMqaDecode(graph, dsaQkv_, st.kCache, st.kScales, st.vCache, st.vScales, dsaTopk_,
-                                         dsaPartialM_, dsaPartialL_, dsaPartialO_, pageTableBuf_, dsaAttnOut_, mqaP);
+          if (kvBf16) {
+            ops::resident::addDsaMqaDecodeBf16(graph, dsaQkv_, st.kCache, st.vCache, dsaTopk_, dsaPartialM_,
+                                               dsaPartialL_, dsaPartialO_, pageTableBuf_, dsaAttnOut_, mqaP);
+          } else {
+            ops::resident::addDsaMqaDecode(graph, dsaQkv_, st.kCache, st.kScales, st.vCache, st.vScales, dsaTopk_,
+                                           dsaPartialM_, dsaPartialL_, dsaPartialO_, pageTableBuf_, dsaAttnOut_, mqaP);
+          }
         } else {
           const NemoDsaMqaParams mqaP{rows, position_, kvLen, config_.idxTopK, config_.attnHeads,
                                       config_.headDim, dsaQkvStride, 1, attnScale};
-          ops::resident::addDsaMqaPrefill(graph, dsaQkv_, st.kCache, st.kScales, st.vCache, st.vScales, dsaTopk_,
-                                          dsaAttnOut_, pageTableBuf_, mqaP);
+          if (kvBf16) {
+            ops::resident::addDsaMqaPrefillBf16(graph, dsaQkv_, st.kCache, st.vCache, dsaTopk_, dsaAttnOut_,
+                                                pageTableBuf_, mqaP);
+          } else {
+            ops::resident::addDsaMqaPrefill(graph, dsaQkv_, st.kCache, st.kScales, st.vCache, st.vScales, dsaTopk_,
+                                            dsaAttnOut_, pageTableBuf_, mqaP);
+          }
         }
         addLinear(graph, dsaAttnOut_, l.dsaWo, subUpdate_, rows);
       }
