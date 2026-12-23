@@ -1,3 +1,11 @@
+# Muse Glimmer 1.5 benchmark source
+
+This branch preserves the Muse Glimmer 1.5 30B INT4 Q4_K experiments on the 48-core Apple M1 Ultra. Its tip contains the v6 engine used at 16K and 128K. The seven tuning commits reconstruct the measured sources from [Paperniuk PR #186](https://github.com/paperniuk/splash/pull/186). Each reconstructed build identity matches the corresponding recorded source identity.
+
+The default `m1-ultra` branch provides the results, input generator and benchmark client in `docs/muse-1.5.md` and `dev/benchmarks/muse_station.py`. Use that client with the historical engine revision you want to measure. Building from this branch requires the upstream development toolchain. The upstream downloads described below are separate builds.
+
+---
+
 > **Unofficial fork: Splash on M1/M2 Macs.**
 > Splash is built by [Inco](https://github.com/incoai/splash): the engine, the models and the draft
 > models are theirs. This fork only adds support for Apple7/8 GPUs (M1, M2), which upstream Splash
