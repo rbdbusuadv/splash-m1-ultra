@@ -1,5 +1,31 @@
 # Splash for M1 Ultra
 
+> **Review build.** This branch carries selected fixes from [Paperniuk 1.9.1-m1](https://github.com/paperniuk/splash/tree/1.9.1-m1) on top of `m1-ultra`. The historical performance figures further down describe earlier builds. No additional speed changes have qualified yet.
+
+## Changes for review
+
+- Keep reasoning that follows an embedded Qwen tool call in the reasoning field in both streaming and complete responses. Preserve tool arguments and the final answer.
+- Match the reference rotary frequencies for both the target and draft. Persistent cache format 3 prevents reuse of keys rotated under format 2. Expect a cold cache and potentially different greedy completions.
+- Protect the latest recoverable checkpoint during optional growth, clear partial KV pages after shortened prefills and reserve room for work after restoring window state.
+- Prepare vision pipelines once before allocating prefill warm-up state.
+
+The server suite passed all 1,436 tests. Cache tests, the new cancellation and partial-page cases, model configuration, family values, NVFP4 page tests and execution plans also passed. The engine size ledger includes 39 additional production lines for the backports.
+
+**Open test gaps.** At 4,096 prefill rows, the engine suite had 501 passes and the same 70 failures as the 499-pass control. A separate 2,048-row diagnostic with an adjusted cancellation fixture passed 571 tests. A tight-memory relaunch case for another model also failed on both builds. The 4,096-row behaviour still needs review before release.
+
+### Preliminary Qwen4 results
+
+One fresh start per build used the [128K protocol](docs/m1-ultra.md#reproduce-the-128k-input). Both calls returned 128 tokens. Each peaked at 25.27 GiB. The responses changed between builds. The cached follow-ups each reused 131,040 tokens and are timed separately.
+
+| Build | Prefill tokens/s | Generated tokens/s | First token | Wall time | Accepted / proposed | Cycles | Cached wall time |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Unchanged control | 1,317.62 | 125.29 | 99.477 s | 100.547 s | 101 / 187 | 27 | 1.378 s |
+| Fixes only | 1,317.15 | 119.03 | 99.512 s | 100.634 s | 99 / 193 | 29 | 1.413 s |
+
+One separate trial that skipped unused final-layer expert groups reached 1,324.37 prefill and 122.82 generated tokens/s. It matched the fixes-only completion. That trial falls short of the historical generation rate and needs replication. Its code is excluded from this branch.
+
+## Earlier benchmark results
+
 A community fork of [Paperniuk's M1/M2 port](https://github.com/paperniuk/splash) of [Inco's Splash](https://github.com/incoai/splash). This branch builds on [PR #186](https://github.com/paperniuk/splash/pull/186) and tunes single-request Qwen4 inference for the 48-core Apple M1 Ultra with 64 GiB of unified memory.
 
 ## Performance enhancements
