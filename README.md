@@ -8,8 +8,11 @@
 - Match the reference rotary frequencies for both the target and draft. Persistent cache format 3 prevents reuse of keys rotated under format 2. Expect a cold cache and potentially different greedy completions.
 - Protect the latest recoverable checkpoint during optional growth, clear partial KV pages after shortened prefills and reserve room for work after restoring window state.
 - Prepare vision pipelines once before allocating prefill warm-up state.
+- Handle null settings in the offline DFlash2 checker. A null score cap leaves scores uncapped. A null vocabulary size uses the target vocabulary.
 
 The server suite passed all 1,436 tests. Cache tests, the new cancellation and partial-page cases, model configuration, family values, NVFP4 page tests and execution plans also passed. The engine size ledger includes 39 additional production lines for the backports.
+
+In a two-turn test with simulated tool output, the client received exactly one tool call and a clean final answer in both streaming and complete responses. All ten draft checker tests passed. Both builds behaved identically in 83 synthetic cache scenarios. A synthetic image test confirmed that the fixed build prepares the vision pipelines once across repeated warm-ups. These tests do not measure model quality.
 
 **Open test gaps.** At 4,096 prefill rows, the engine suite had 501 passes and the same 70 failures as the 499-pass control. A separate 2,048-row diagnostic with an adjusted cancellation fixture passed 571 tests. A tight-memory relaunch case for another model also failed on both builds. The 4,096-row behaviour still needs review before release.
 
@@ -32,7 +35,9 @@ A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/spla
 
 ### 128K context
 
-Each request processed **131,072 uncached input tokens** and generated **128 greedy tokens**. Wall time includes the request and response, excluding model load and warm-up. Compare builds within each model. The tokenisers fit different amounts of source text into the same token budget.
+**128K is the publication standard for this fork.** Each benchmark uses **131,072 uncached input tokens** and **128 greedy output tokens**. We use shorter prompts locally to screen patches. To qualify as an optimisation, a patch must show a repeatable gain at 128K with the same model and settings.
+
+Wall time includes the request and response, excluding model load and warm-up. Compare builds within each model. The tokenisers fit different amounts of source text into the same token budget.
 
 | Model | Build | Runs | Prefill tokens/s | Generation tokens/s | Wall time | Peak engine memory |
 |---|---|---:|---:|---:|---:|---:|
