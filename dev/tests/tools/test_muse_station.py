@@ -1,3 +1,4 @@
+import io
 import json
 import unittest
 from unittest.mock import patch
@@ -20,6 +21,19 @@ class MuseStationTests(unittest.TestCase):
                 self.assertEqual(ids[-24:], suffix)
                 self.assertTrue(text.endswith(muse.INSTRUCTION.encode()))
                 self.assertEqual(text.count(b"in the afternoon.\n"), records)
+
+    def test_offline_defaults_match_the_published_128k_prompt(self):
+        raw, ids, encoded = muse.prompt()
+        self.assertEqual(len(ids), 131072)
+        self.assertEqual((raw, ids, encoded), muse.prompt(128))
+        for flag, expected in (("--ids", encoded), ("--text", raw)):
+            with self.subTest(flag=flag), patch("sys.argv", ["bench", flag]), patch("sys.stdout") as out:
+                muse.main()
+                out.buffer.write.assert_called_once_with(expected)
+        with patch("sys.argv", ["bench"]), patch("sys.stdout", new_callable=io.StringIO) as out:
+            muse.main()
+            self.assertEqual(len(out.getvalue().splitlines()), 1)
+            self.assertIn("128K verified  tokens=131072", out.getvalue())
 
     def test_wrong_size(self):
         with self.assertRaises(ValueError):

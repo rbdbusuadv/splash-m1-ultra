@@ -1,7 +1,7 @@
-"""Reproduce the synthetic Muse Glimmer 1.5 station prompts offline.
+"""Reproduce the 128K Muse Glimmer 1.5 station benchmark.
 
-With no arguments, verify all three sizes. Use --size 16 --ids for the
-original JSON token stream or --size 16 --text for its readable form.
+With no arguments, verify the 131,072-token prompt offline. Use --ids for
+the original JSON token stream or --text for the readable form.
 The report body and instruction were tokenized separately without special
 tokens. Use the IDs directly to preserve the original benchmark input.
 """
@@ -146,7 +146,7 @@ def reports():
         )
 
 
-def prompt(size):
+def prompt(size=128):
     """Check and return the ASCII text, integer IDs and original JSON bytes."""
     if size not in IDS_SHA256:
         raise ValueError("Expected a size of 8K, 16K or 128K")
@@ -209,7 +209,7 @@ def run(url, model, size):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--size", type=int, choices=tuple(IDS_SHA256),
-                        help="prompt size in units of 1,024 tokens (default 8 for output)")
+                        help="prompt size in units of 1,024 tokens (default 128 offline)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--text", action="store_true", help="write the synthetic prompt to stdout")
     mode.add_argument("--ids", action="store_true", help="write the exact JSON token array to stdout")
@@ -222,15 +222,14 @@ def main():
             parser.error("--run needs an explicit --size and --model")
         run(args.run, args.model, args.size)
         return
+    size = args.size or 128
+    raw, ids, encoded = prompt(size)
     if args.text or args.ids:
-        raw, _, encoded = prompt(args.size or 8)
         sys.stdout.buffer.write(raw if args.text else encoded)
         return
 
-    for size in (args.size,) if args.size else IDS_SHA256:
-        raw, ids, encoded = prompt(size)
-        print(f"{size}K verified  tokens={len(ids)}  ids_sha256={hashlib.sha256(encoded).hexdigest()}"
-              f"  text_sha256={hashlib.sha256(raw).hexdigest()}")
+    print(f"{size}K verified  tokens={len(ids)}  ids_sha256={hashlib.sha256(encoded).hexdigest()}"
+          f"  text_sha256={hashlib.sha256(raw).hexdigest()}")
 
 
 if __name__ == "__main__":
