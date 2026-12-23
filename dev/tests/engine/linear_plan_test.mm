@@ -2309,20 +2309,25 @@ void ultraQ4KPrefillDispatch(metal::MetalBackend &backend) {
     metal::CommandGraph graph;
     (void)linear.add(graph, buffers, weights, plan);
     const auto &ops = graph.dispatches();
-    require(ops.size() == (packed ? 2u : 1u) && ops.back().pipelineName == name,
+    require(ops.size() == (packed ? 3u : 1u) && ops.back().pipelineName == name,
             "M1 Ultra Q4_K prefill tile dispatch");
     if (packed)
-      require(ops[0].pipelineName == "gguf_q4k_prepare" && ops[0].threadgroups.x == k / 32 &&
-                  ops[0].threadgroups.y == n / 64 && ops[1].threadgroups.x == rows / 16 &&
-                  ops[1].threadgroups.y == n / 256,
+      require(ops[0].pipelineName == "gguf_q4k_activations" && ops[0].threadgroups.x == k / 32 &&
+                  ops[0].threadgroups.y == rows / 32 && ops[1].pipelineName == "gguf_q4k_prepare" &&
+                  ops[1].threadgroups.x == k / 32 &&
+                  ops[1].threadgroups.y == n / 64 && ops[2].threadgroups.x == rows / 16 &&
+                  ops[2].threadgroups.y == n / 256,
               "M1 Ultra Q4_K prepare and multiply grids");
   };
-  constexpr uint64_t bytes = uint64_t{k} * n * 2;
+  constexpr uint64_t bytes = uint64_t{k} * (n * 2 + 2048 * 4);
   const Linear ultra = gpu(7, 48);
   auto ffn = weights.shape();
   ffn.outputSize = 19968;
-  require(ultra.scratchSize(ffn, 2048).partials >= uint64_t{k} * 19968 * 2,
+  require(ultra.scratchSize(ffn, 2048).partials >= uint64_t{k} * (19968 * 2 + 2048 * 4),
           "M1 Ultra FFN workspace must hold one expanded projection");
+  std::swap(ffn.inputSize, ffn.outputSize);
+  require(ultra.scratchSize(ffn, 2048).partials >= uint64_t{19968} * (k * 2 + 2048 * 4),
+          "M1 Ultra down projection needs enough space for all widened rows");
   check(ultra, 2048, LinearEpilogue::None, "gguf_q4k_prepared_a", bytes, true);
   check(ultra, 1024, LinearEpilogue::UpWithGate, "gguf_q4k_prepared_g", bytes, true);
   check(ultra, 2048, LinearEpilogue::None, "gguf_prefill_mma_q4k_full_a");

@@ -654,11 +654,17 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     // A full chunk reuses the expanded weights over all its row tiles.
     // Reuse the split-K workspace only in this unsplit branch. The regular
     // full-tile kernel still serves smaller segments and scratchless callers.
+    const uint64_t weightBytes = uint64_t{k} * s.outputSize * sizeof(uint16_t);
+    const uint64_t inputBytes = uint64_t{k} * w.rows * sizeof(float);
     if (fullQ4K && w.rows >= 1024 && colTiles >= 4 && colTiles % 4 == 0 && s.outputSize <= 19968 &&
-        b.scratch.partials.sizeBytes() >= uint64_t{k} * s.outputSize * sizeof(uint16_t)) {
-      graph.add("gguf_q4k_prepare", {s.plane0, s.meta, b.scratch.partials}, params,
+        b.scratch.partials.sizeBytes() >= weightBytes + inputBytes) {
+      const auto weights = b.scratch.partials.view(0, weightBytes);
+      const auto inputs = b.scratch.partials.view(weightBytes, inputBytes);
+      graph.add("gguf_q4k_activations", {b.input, inputs}, params, {k / 32, w.rows / 32, 1},
+                {kMmaPrefillThreads, 1, 1});
+      graph.add("gguf_q4k_prepare", {s.plane0, s.meta, weights}, params,
                 {k / 32, colTiles, 1}, {GGUF_TILE_COLUMNS, 1, 1});
-      std::vector<metal::MetalBuffer> packed{b.input, b.scratch.partials, b.output};
+      std::vector<metal::MetalBuffer> packed{inputs, weights, b.output};
       if (epilogue == 'g') packed.push_back(epilogueInput(b, w.epilogue));
       graph.add(std::string("gguf_q4k_prepared_") + epilogue, std::move(packed), params,
                 {rowTiles * 4, colTiles / 4, 1}, {kMmaPrefillThreads, 1, 1});
