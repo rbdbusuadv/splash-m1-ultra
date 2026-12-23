@@ -1,15 +1,11 @@
 // What one prefill command of a runtime may hold (model::commandLimits) and
 // what a command or a pass of it computes (model::prefillCommandWork), at the
-// layouts of the families the runtime serves: Qwen3.8-27B, Qwen3.6-35B-A3B,
-// Qwen3.5-122B-A10B, Flint and Qwen3.8-Flash-Next. Every family's bound of
-// one attention layer's pairs is a full chunk's at the end of its native
-// window of 262,144 tokens, as Bootstrap set it, not that times its
-// attention layers; a streamed 35B's group of 8192 rows fits it up to
-// position 61,183, half the rows up to 128,511; a 122B's group past it
-// exceeds it in every pass, one that runs no attention layer too, as passes
-// never lower a layer's pairs; Flint past its native window exceeds it as a
-// dense target does, its full-history layers being the heaviest; Flash-Next
-// keeps its group within 3.2 % of it at any depth. A
+// layouts of Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B, Flint,
+// Qwen3.8-Flash-Next and Muse. One attention layer's bound counts a full
+// chunk at the end of that family's native window. Test the exact positions
+// where streamed groups must shrink for both 2048 and 4096 rows. Passes
+// never lower a layer's pair count. Flint's full-history layers are the
+// heaviest. Flash-Next keeps its group within 3.2 % of the bound. A
 // command holds its chunks' rows, passes over the target's layers at a pass
 // a layer (one with the Neural Engine's FFN split, whose least chunk is the
 // fewest rows of a command at its rate), one lane past a chunk, and one
@@ -18,6 +14,7 @@
 // pass.
 #include "TestChecks.hpp"
 #include "model/Flint.hpp"
+#include "model/MuseGlimmer.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
 #include "model/Qwen4Exp.hpp"
@@ -37,7 +34,13 @@ using namespace splash;
 using splash::test::require;
 
 constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
-constexpr uint64_t kLayerPairs = 534'774'784;
+constexpr uint32_t kWindow = 262'144;
+// Sum the rows' key counts from (window - rows + 1) to window.
+constexpr uint64_t pairCap(uint64_t window, uint32_t rows) {
+  return rows * (2 * window - rows + 1) / 2;
+}
+static_assert(pairCap(kWindow, 2048) == 534'774'784 && pairCap(kWindow, 4096) == 1'065'355'264);
+constexpr uint64_t kLayerPairs = pairCap(kWindow, kChunk);
 
 // A runtime's geometry of `layout`: its commands a prefill group's chunks
 // (`groups`) or one, its K/V spilling (`spills`, a block-sparse target's) or
@@ -83,18 +86,37 @@ void testPairCapIsTodaysPerLayerCap() {
             "a family's bound of one attention layer's pairs is not today's per-layer bound");
 }
 
-void testStreamedGroupHalvesPast61K() {
+void testMusePairCapUsesItsCommandRows() {
+  auto muse = geometryOf<model::MuseGlimmerLayout>();
+  muse.target.lanes = 1;
+  muse.prefillChunkRows = ops::kMuseAccelerateRows;
+  const auto cap = model::commandLimits(muse, 0);
+  constexpr uint32_t end = 1'048'576, rows = 2048;
+  require(cap.commandRows == rows && cap.attentionPairs == pairCap(end, rows) &&
+              layerPairs(muse, end - rows, rows) == cap.attentionPairs &&
+              layerPairs(muse, end - rows + 1, rows) > cap.attentionPairs,
+          "Muse's full-history layers did not use the 2048-row bound at the end of their native window");
+}
+
+void testStreamedGroupBoundaries() {
   const model::RuntimeGeometry geometry = geometryOf<model::Qwen3_6MoeLayout>(true);
-  require(layerPairs(geometry, 61'183, 4 * kChunk) <= kLayerPairs &&
-              layerPairs(geometry, 61'184, 4 * kChunk) > kLayerPairs,
-          "a streamed 35B's group of 8192 rows does not fit the bound up to position 61,183 alone");
-  require(layerPairs(geometry, 128'511, 2 * kChunk) <= kLayerPairs &&
-              layerPairs(geometry, 128'512, 2 * kChunk) > kLayerPairs,
-          "half a streamed 35B's group does not fit the bound up to position 128,511 alone");
+  struct Boundary {
+    uint32_t chunk, lastFull, lastHalf;
+  };
+  for (const auto [chunk, lastFull, lastHalf] :
+       {Boundary{2048, 61'183, 128'511}, Boundary{4096, 56'831, 125'951}}) {
+    const uint64_t cap = pairCap(kWindow, chunk);
+    require(layerPairs(geometry, lastFull, 4 * chunk) <= cap &&
+                layerPairs(geometry, lastFull + 1, 4 * chunk) > cap,
+            "a streamed 35B full group crossed its per-layer pair boundary");
+    require(layerPairs(geometry, lastHalf, 2 * chunk) <= cap &&
+                layerPairs(geometry, lastHalf + 1, 2 * chunk) > cap,
+            "a streamed 35B half group crossed its per-layer pair boundary");
+  }
 }
 
 // Qwen3.5-122B-A10B's 48 layers, every fourth attention (layers 3, 7, ...,
-// 47): a group of 8192 rows at position 70,000 computes in each attention
+// 47): a four-chunk group at position 70,000 computes in each attention
 // layer more pairs than one layer may, and every pass of 19 counts them,
 // those that run no attention layer too (pass 0 runs layers 0-1, pass 2
 // layers 4-5), as a pass does not split a layer.
@@ -103,7 +125,7 @@ void testLayerPairsIgnorePasses() {
       geometryOf(model::kQwen3_5_122BLayout, model::kQwen3_5_122BLayout.kvLayout(), true, false);
   const uint64_t whole = layerPairs(geometry, 70'000, 4 * kChunk);
   require(geometry.target.layers == 48 && geometry.target.attentionLayerCount() == 12 && whole > kLayerPairs,
-          "a 122B group of 8192 rows at position 70,000 kept within the bound of one layer's pairs");
+          "a 122B four-chunk group at position 70,000 kept within the bound of one layer's pairs");
   for (uint32_t pass = 0, first = 0; pass < 19; ++pass) {
     require(layerPairs(geometry, 70'000, 4 * kChunk, first, 19 - pass) == whole,
             "pass " + std::to_string(pass) + " of 19 did not count the heaviest attention layer's pairs of the target");
@@ -113,11 +135,12 @@ void testLayerPairsIgnorePasses() {
 
 void testFlintHalvesPastNativeLikeDense() {
   const model::RuntimeGeometry geometry = geometryOf<model::FlintLayout>(true);
-  require(layerPairs(geometry, 260'096, kChunk) == kLayerPairs && layerPairs(geometry, 260'097, kChunk) > kLayerPairs,
+  constexpr uint32_t last = kWindow - kChunk;
+  require(layerPairs(geometry, last, kChunk) == kLayerPairs && layerPairs(geometry, last + 1, kChunk) > kLayerPairs,
           "a Flint chunk past its native window kept within the bound: its full-history layers did not count");
   // A pass of sliding layers alone counts the full-history layers' pairs.
   for (uint32_t pass = 0; pass < geometry.target.layers; ++pass)
-    require(layerPairs(geometry, 260'097, kChunk, pass, geometry.target.layers - pass) > kLayerPairs,
+    require(layerPairs(geometry, last + 1, kChunk, pass, geometry.target.layers - pass) > kLayerPairs,
             "a Flint pass of one layer lowered the heaviest layer's pairs");
 }
 
@@ -187,7 +210,8 @@ void testPassesCountTheirOwnLayers() {
 int main() {
   try {
     testPairCapIsTodaysPerLayerCap();
-    testStreamedGroupHalvesPast61K();
+    testMusePairCapUsesItsCommandRows();
+    testStreamedGroupBoundaries();
     testLayerPairsIgnorePasses();
     testFlintHalvesPastNativeLikeDense();
     testFlashNextKeepsItsGroupAtAnyDepth();

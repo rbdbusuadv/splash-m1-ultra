@@ -27,8 +27,9 @@ done
 for value in -1 1048576 4294967296 10x '' '0,'; do
     reject '--histories requires integers' --histories "$value"
 done
-for value in 0 2049 -1 1x '' '64,'; do
-    reject '--rows requires integers' --rows "$value"
+# Keep an accepted out-of-range row count from reaching Metal if the bound regresses.
+for value in 0 4097 -1 1x '' '64,'; do
+    reject '--rows requires integers' --rows "$value" --sentinel 1
 done
 for value in typo '' '27b,' '27b,typo' ',35b' flint 'flint-window,' inkling 'inkling-full,'; do
     reject '--shapes takes 27b, 35b, 122b, fn, q4, flint-window, flint-full, inkling-window or inkling-full' --shapes "$value"
@@ -48,6 +49,6 @@ reject 'unknown option --unknown' --unknown 1
 reject 'does not hold whole alignment units' --shapes 27b --extent-pages 448
 # Valid values must reach the final sentinel, still without opening Metal.
 reject 'unknown option --sentinel' \
-    --lanes 1,2,3,4 --histories 0,2048,131072 --rows 1,64,2048 --repeat 1 \
+    --lanes 1,2,3,4 --histories 0,2048,131072 --rows 1,64,2048,2049,4096 --repeat 1 \
     --shapes 27b,35b,fn,q4,flint-window,flint-full,inkling-window,inkling-full --qsa pages --located --extent-pages 512 --sentinel 1
 echo 'attention-sweep CLI validation: PASS'

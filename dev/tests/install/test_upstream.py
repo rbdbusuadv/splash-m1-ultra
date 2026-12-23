@@ -30,6 +30,7 @@ from dev.tests.installer_fixtures import (
     DENSE,
     DRAFT_COMMIT,
     FLINT,
+    GGML,
     GGUF_CONFIGS,
     INKLING,
     ISTA,
@@ -37,6 +38,7 @@ from dev.tests.installer_fixtures import (
     ISTA_TABLES,
     MODEL,
     MOE,
+    NANO,
     PROCESSOR,
     QWEN4,
     RADIXARK_DRAFT,
@@ -106,8 +108,15 @@ class UpstreamTest(unittest.TestCase):
             upstream.prepare(chosen)
         return output.getvalue(), warnings.getvalue()
 
-    def test_every_family_names_its_own_draft_repository(self):
-        repos = [family.draft_repo for family in families.FAMILIES]
+    def test_every_family_with_an_external_draft_names_its_own_repository(self):
+        self.assertEqual(
+            [family for family in families.FAMILIES if family.draft_repo is None],
+            [NANO],
+        )
+        self.assertEqual(NANO.former_drafts, ())
+        repos = [
+            family.draft_repo for family in families.FAMILIES if family is not NANO
+        ]
         # The drafts a family named before are no family's now.
         repos += [repo for family in families.FAMILIES for repo in family.former_drafts]
         for repo in repos:
@@ -243,10 +252,54 @@ class UpstreamTest(unittest.TestCase):
         # A tokenizer.json that is none.
         self.assertIsNone(upstream._reasoning(MOE.name, files))
 
+    def check_resident_family(self):
+        # The resident GGUF reader supports array-valued dimensions and derives
+        # the vocabulary from the embedding rows when vocab_size is absent.
+        headers = self.root / "target"
+        headers.mkdir()
+        metadata = {
+            "general.architecture": "nemochonk",
+            "nemochonk.block_count": [1],
+        }
+        tensors = [
+            "output_norm.weight",
+            "hc_head_read.weight",
+            "output.weight",
+            "blk.0.attn_norm.weight",
+            "blk.0.attn_q.weight",
+            "blk.0.attn_output.weight",
+        ]
+        write_target(
+            headers / "target.gguf",
+            metadata,
+            [("token_embd.weight", [3072, 262144], GGML["Q8_0"])]
+            + [(name, [256], GGML["F32"]) for name in tensors],
+        )
+        tokenizer = self.root / "tokenizer" / "tekken.json"
+        tokenizer.parent.mkdir()
+        tokenizer.write_text(json.dumps({"config": {"default_vocab_size": 262144}}))
+        self.assertEqual(assembly.vocabulary(self.root), 262144)
+        self.assertIs(
+            upstream.check_model("mistral", "none", tokenizer, headers=headers), NANO
+        )
+        draft = draft_dir(self.root / "draft", DENSE)
+        with self.assertRaisesRegex(models.ModelError, "without an external draft"):
+            upstream.check_model(
+                "mistral",
+                "none",
+                tokenizer,
+                headers=headers,
+                draft=draft / "config.json",
+            )
+
     def test_family_is_identified_by_architecture_not_name(self):
         # The engine's check (its model-check command), with and without the
         # draft, of each family's MLX checkpoint (Inkling 2's release's).
         for family in families.FAMILIES:
+            if family is NANO:
+                # The resident target has a Tekken tokenizer and GGUF headers.
+                self.check_resident_family()
+                continue
             config = mlx_target(self.root / family.name, family) / "config.json"
             draft = draft_dir(self.root / family.name / "draft", family)
             vision = "safetensors" if family.vision else "none"

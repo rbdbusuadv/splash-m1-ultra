@@ -3,6 +3,7 @@
 #include "metal/abi/MoE.h"
 #include "model/WeightLayout.hpp"
 #include "ops/DraftSelector.hpp"
+#include "ops/ExecutionPlans.hpp"
 #include "ops/MoE.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/Sampling.hpp"
@@ -20,13 +21,14 @@ using splash::test::attentionRow;
 using splash::test::rejects;
 using splash::test::require;
 
-// A workspace holds tile splits of a geometry's tiles (ops::PagedAttention::
-// workspace): a prompt chunk's arena kAttentionSequenceSplits, which hold the
-// plan of any one sequence of up to the budget's rows after any history, a
-// decode lane's kAttentionMaximumSplits, a lane's one tile at the most
-// splits, so that every lane of a step attends in one dispatch.
+// The prefill arena needs at least one slot per query tile across the full
+// budget and the original split capacity for short chunks. Each decode lane
+// needs kAttentionMaximumSplits slots to attend in a single dispatch.
 void attention() {
   using namespace splash;
+  DeviceCapabilities device;
+  device.appleGpuFamily = 10;
+  const ops::ExecutionPlans plans(device, ops::Int8Activations::Off);
   for (const uint32_t queryHeads : {16U, 24U}) {
     const kv::Layout layout{1, queryHeads == 16 ? 2U : 4U, 256};
     const auto slots = [&](uint32_t count) { return ops::PagedAttention::workspace(count, queryHeads, layout); };
@@ -34,11 +36,17 @@ void attention() {
       require(slots(count).partialsBytes == uint64_t{count} * 8 * queryHeads * 256 * 4 &&
                   slots(count).statisticsBytes == uint64_t{count} * 8 * queryHeads * 2 * 4,
               "an attention workspace is not its tile splits' partials and statistics");
-    const ops::AttentionWorkspace chunk = slots(ops::kAttentionSequenceSplits);
-    require(chunk.partialsBytes == (queryHeads == 24 ? 48U : 32U) * uint64_t{1024 * 1024},
-            "a prompt chunk's attention workspace changed");
-    for (uint32_t rows = 1; rows <= 2048; ++rows)
+    const auto shortChunk = slots(ops::kAttentionSequenceSplits);
+    require(shortChunk.partialsBytes == (queryHeads == 24 ? 48U : 32U) * uint64_t{1024 * 1024},
+            "the 2048-row attention workspace changed");
+    const auto fullChunk = plans.sequenceAttentionWorkspace(queryHeads, layout);
+    const auto fullSlots = slots(kv::attentionTiles(kv::kChunkedPrefillMaximumRows));
+    require(fullChunk.partialsBytes == fullSlots.partialsBytes &&
+                fullChunk.statisticsBytes == fullSlots.statisticsBytes,
+            "the full prefill workspace does not hold one split per tile");
+    for (uint32_t rows = 1; rows <= kv::kChunkedPrefillMaximumRows; ++rows)
       for (const uint32_t history : {0U, 65536U, 1'000'000U}) {
+        const auto &chunk = rows <= 2048 ? shortChunk : fullChunk;
         const std::array sequence{ops::PagedAttention::chunkParams(history, rows, (rows + 31) / 32 * 32,
                                                                    (history + rows + 31) / 32)};
         const auto plan = ops::PagedAttention::plan(sequence, queryHeads, layout, ops::kApple10Attention,
@@ -147,7 +155,7 @@ void moe() {
                              .sharedSlices = 2,
                              .sharedGate = false};
   for (const MoeShape shape : {MoeShape{256, 8, 2, 512}, MoeShape{2048, 256, 8, 512}, kSlices}) {
-    for (uint32_t rows = 1; rows <= 2048; ++rows)
+    for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows)
       checkMoe(MoE::plan(shape, rows, {MoeExpertTile::M32}).workspace(), shape, rows, 32);
     const auto single = MoE::plan(shape, 8, {MoeExpertTile::M8}).workspace();
     for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
@@ -188,7 +196,7 @@ void moe() {
                       {.expertTile = MoeExpertTile::M8, .gateUpPartitions = 2, .downPartitions = 1,
                        .chainedPasses = true});
     }, "invalid MoE chained passes", "chained passes of two K partition counts were planned");
-    for (const uint32_t rows : {0U, 2049U})
+    for (const uint32_t rows : {0U, SPLASH_PREFILL_TOKEN_BUDGET + 1})
       rejects([&] { (void)MoE::plan(shape, rows, {MoeExpertTile::M32}); }, "invalid MoE rows",
               "a MoE step of no rows or past the budget was planned");
   }

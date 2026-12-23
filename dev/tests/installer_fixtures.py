@@ -31,6 +31,7 @@ FLASH_NEXT = families.named("Qwen3.8-Flash-Next")
 QWEN4 = families.named("Qwen4-35B-A3B")
 FLINT = families.named("Flint")
 INKLING = families.named("Inkling-2-Mini")
+NANO = families.named("NemoChonk-Nano-95B-A7B")
 # The families whose config.json fixture is the one the installer derives
 # from their GGUF, or the release's where it holds the keys of that one
 # (Inkling 2's); an MLX config.json of one is mlx-config.json.
@@ -549,7 +550,10 @@ def fake_hub(test, cache, *, target=DENSE, commit="a" * 40):
     fake = FakeHub(test, cache)
     fake.publish(MODEL, commit, lambda p: mlx_target(p, target))
     for family in families.FAMILIES:
-        fake.publish(family.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, family))
+        if family.draft_repo is not None:
+            fake.publish(
+                family.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, family)
+            )
     return fake
 
 
