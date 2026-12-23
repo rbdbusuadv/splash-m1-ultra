@@ -847,14 +847,35 @@ void NemoChonkModel::allocateStateAndScratch() {
   logitsF32_ = allocScratch(uint64_t{lmRows} * config_.vocab * sizeof(float), "nemochonk/logits-f32");
   argmaxBuf_ = allocScratch(uint64_t{kArgmaxGroups} * sizeof(NemoArgmaxPartial), "nemochonk/argmax");
 
+  dsaScores_ = allocScratch(uint64_t{std::min(maxChunk, kScoreRows)} * totalPositions_ * sizeof(float),
+                            "nemochonk/dsa-scores");
+
+  // In GPU-only mode submitChunk dispatches each stage serially. Index
+  // scores are live only through top-k. GDP, DSA decode reduction, and
+  // FFN each start a fresh set of disjoint views into that allocation.
+  // Keep independent buffers for ANE overlap or when a view won't fit.
+  const bool reuseScores = !options_.aneMixer && !options_.aneFfn;
+  const auto stageScratch = [&](uint64_t &offset, uint64_t bytes, const char *label) {
+    bytes = std::max<uint64_t>(bytes, 256);
+    if (!reuseScores || offset > dsaScores_.sizeBytes() || bytes > dsaScores_.sizeBytes() - offset)
+      return allocScratch(bytes, label);
+    auto view = backend_.view(dsaScores_, offset, bytes);
+    offset += alignUp(bytes);
+    return view;
+  };
+
   // GDP scratch.
-  qkvg_ = allocScratch(uint64_t{maxStoreRows} * qkvgStride * sizeof(uint16_t), "nemochonk/gdp-qkvg");
-  ba_ = allocScratch(uint64_t{maxStoreRows} * 128 * sizeof(uint16_t), "nemochonk/gdp-ba");
-  convOut_ = allocScratch(uint64_t{maxChunk} * convChannels * sizeof(float), "nemochonk/gdp-conv-out");
-  gdpBeta_ = allocScratch(uint64_t{maxChunk} * config_.householder * config_.ssmHeads * sizeof(float), "nemochonk/gdp-beta");
-  gdpDecay_ = allocScratch(uint64_t{maxChunk} * config_.ssmHeads * sizeof(float), "nemochonk/gdp-decay");
-  gdpOutF32_ = allocScratch(uint64_t{maxChunk} * config_.ssmInner * sizeof(float), "nemochonk/gdp-out-f32");
-  gdpGated_ = allocScratch(uint64_t{maxStoreRows} * config_.ssmInner * sizeof(uint16_t), "nemochonk/gdp-gated");
+  uint64_t gdpOffset = 0;
+  qkvg_ = stageScratch(gdpOffset, uint64_t{maxStoreRows} * qkvgStride * sizeof(uint16_t), "nemochonk/gdp-qkvg");
+  ba_ = stageScratch(gdpOffset, uint64_t{maxStoreRows} * 128 * sizeof(uint16_t), "nemochonk/gdp-ba");
+  convOut_ = stageScratch(gdpOffset, uint64_t{maxChunk} * convChannels * sizeof(float), "nemochonk/gdp-conv-out");
+  gdpBeta_ = stageScratch(gdpOffset, uint64_t{maxChunk} * config_.householder * config_.ssmHeads * sizeof(float),
+                          "nemochonk/gdp-beta");
+  gdpDecay_ = stageScratch(gdpOffset, uint64_t{maxChunk} * config_.ssmHeads * sizeof(float), "nemochonk/gdp-decay");
+  gdpOutF32_ = stageScratch(gdpOffset, uint64_t{maxChunk} * config_.ssmInner * sizeof(float),
+                            "nemochonk/gdp-out-f32");
+  gdpGated_ = stageScratch(gdpOffset, uint64_t{maxStoreRows} * config_.ssmInner * sizeof(uint16_t),
+                           "nemochonk/gdp-gated");
 
   // DSA scratch.
   const uint32_t dsaQkvCols = config_.attnHeads * config_.headDim + 2 * config_.headDim;
@@ -863,28 +884,31 @@ void NemoChonkModel::allocateStateAndScratch() {
   dsaIq_ = allocScratch(uint64_t{maxStoreRows} * config_.idxHeads * config_.idxDim * sizeof(uint16_t), "nemochonk/dsa-iq");
   dsaIkRaw_ = allocScratch(uint64_t{maxStoreRows} * config_.idxDim * sizeof(uint16_t), "nemochonk/dsa-ik-raw");
   dsaIw_ = allocScratch(uint64_t{maxChunk} * 8 * sizeof(float), "nemochonk/dsa-iw");
-  dsaScores_ = allocScratch(uint64_t{std::min(maxChunk, kScoreRows)} * totalPositions_ * sizeof(float),
-                            "nemochonk/dsa-scores");
   dsaTopkScratch_ = allocScratch(uint64_t{2120} * sizeof(uint32_t), "nemochonk/dsa-topk-scratch");
   std::memset(dsaTopkScratch_.contents(), 0, dsaTopkScratch_.sizeBytes());
   dsaTopk_ = allocScratch(uint64_t{maxChunk} * config_.idxTopK * sizeof(uint32_t), "nemochonk/dsa-topk");
+  uint64_t decodeOffset = 0;
   const uint64_t maxDecodePartialSlots = uint64_t{kDsaDecodeRowCutoff} * kMaxDecodeSplits * config_.attnHeads;
-  dsaPartialM_ = allocScratch(maxDecodePartialSlots * sizeof(float), "nemochonk/dsa-partial-m");
-  dsaPartialL_ = allocScratch(maxDecodePartialSlots * sizeof(float), "nemochonk/dsa-partial-l");
-  dsaPartialO_ = allocScratch(maxDecodePartialSlots * config_.headDim * sizeof(float), "nemochonk/dsa-partial-o");
+  dsaPartialM_ = stageScratch(decodeOffset, maxDecodePartialSlots * sizeof(float), "nemochonk/dsa-partial-m");
+  dsaPartialL_ = stageScratch(decodeOffset, maxDecodePartialSlots * sizeof(float), "nemochonk/dsa-partial-l");
+  dsaPartialO_ = stageScratch(decodeOffset, maxDecodePartialSlots * config_.headDim * sizeof(float),
+                              "nemochonk/dsa-partial-o");
   dsaAttnOut_ = allocScratch(uint64_t{maxStoreRows} * config_.attnHeads * config_.headDim * sizeof(uint16_t),
                              "nemochonk/dsa-attn-out");
 
   // Dense FFN & MoE scratch.
   const uint32_t maxInter = std::max(config_.denseFfn, config_.moeExpertFfn);
-  denseInter_ = allocScratch(uint64_t{maxStoreRows} * maxInter * sizeof(uint16_t), "nemochonk/dense-inter");
+  uint64_t ffnOffset = 0;
+  denseInter_ = stageScratch(ffnOffset, uint64_t{maxStoreRows} * maxInter * sizeof(uint16_t), "nemochonk/dense-inter");
   moeLatent_ = allocScratch(uint64_t{maxStoreRows} * config_.moeLatent * sizeof(uint16_t), "nemochonk/moe-latent");
   moeRouted_ = allocScratch(uint64_t{maxStoreRows} * config_.moeLatent * sizeof(uint16_t), "nemochonk/moe-routed");
   moeNormed_ = allocScratch(uint64_t{maxStoreRows} * config_.moeLatent * sizeof(uint16_t), "nemochonk/moe-normed");
   zeroLatent_ = allocScratch(uint64_t{maxChunk} * config_.moeLatent * sizeof(uint16_t), "nemochonk/moe-zero-latent");
   std::memset(zeroLatent_.contents(), 0, zeroLatent_.sizeBytes());
-  zeroHidden_ = allocScratch(uint64_t{maxStoreRows} * config_.hidden * sizeof(uint16_t), "nemochonk/zero-hidden");
-  std::memset(zeroHidden_.contents(), 0, zeroHidden_.sizeBytes());
+  if (options_.aneFfn) {
+    zeroHidden_ = allocScratch(uint64_t{maxStoreRows} * config_.hidden * sizeof(uint16_t), "nemochonk/zero-hidden");
+    std::memset(zeroHidden_.contents(), 0, zeroHidden_.sizeBytes());
+  }
 
   const uint64_t maxRoutes = uint64_t{maxChunk} * config_.expertsPerToken;
   const uint32_t maxTileRows = 32;
