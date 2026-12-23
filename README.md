@@ -1,3 +1,35 @@
+# Splash for M1 Ultra
+
+A community fork of [Paperniuk's M1/M2 port](https://github.com/paperniuk/splash) of [Inco's Splash](https://github.com/incoai/splash). This branch builds on [PR #186](https://github.com/paperniuk/splash/pull/186) and tunes single-request Qwen4 inference for the 48-core Apple M1 Ultra with 64 GiB of unified memory.
+
+## Performance enhancements
+
+On a 131,072-token input, the tuned build reached **1,318 prefill tokens/s** and **133 generated tokens/s**. The same request finished **10.17 seconds sooner** than with Splash 1.8.2-m1. Peak engine memory increased by 0.58 GiB.
+
+| Qwen4-35B-A3B Unbound oQ45 | 1.8.2-m1 | M1 Ultra build | Change |
+|---|---:|---:|---:|
+| Prefill, tokens/s | 1,197.59 | 1,318.09 | +10.06% |
+| Generation, tokens/s | 113.70 | 133.05 | +17.02% |
+| Time to first token | 109.45 s | 99.44 s | −10.01 s |
+| Wall time | 110.62 s | 100.45 s | −10.17 s |
+| Peak engine memory | 24.69 GiB | 25.27 GiB | +0.58 GiB |
+
+The results are medians of two fresh starts per build, run in opposite orders. Each request used the same synthetic prompt and returned 128 greedy tokens. All four answers matched byte for byte. These numbers describe the full builds on one workload. [See measurements and controls](docs/m1-ultra.md).
+
+### What changed
+
+- Process up to 4,096 target rows per prefill chunk while preserving DFlash2's 2,048-token window. Split capture work at draft boundaries.
+- Use a 16-SIMD-group Gated DeltaNet path on eligible single-lane, 48-core verification steps. Other shapes retain the existing path.
+- Optimise selected Q4_K expert and Q8_0 projection kernels for GGUF models. The Unbound comparison above uses MLX affine weights, so it does not measure GGUF-specific gains.
+
+### Build and branches
+
+The **m1-ultra** branch carries the measured code. Review branches hold experiments until their correctness and performance are established. The original **m1** branch tracks the source port at fork creation.
+
+Check the [source requirements](docs/README.md), then run `make -j4 all` from the repository root to build the native engine and Metal libraries. The packages and installer links in the inherited documentation below belong to their respective upstream projects. They do not install this branch's custom kernels.
+
+## Upstream M1/M2 documentation
+
 > **Unofficial fork: Splash on M1/M2 Macs.**
 > Splash is built by [Inco](https://github.com/incoai/splash): the engine, the models and the draft
 > models are theirs. This fork only adds support for Apple7/8 GPUs (M1, M2), which upstream Splash
