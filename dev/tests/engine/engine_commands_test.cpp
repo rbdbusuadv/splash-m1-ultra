@@ -1132,6 +1132,44 @@ void recordPrefills(Executor &model, RanRows &commands) {
   };
 }
 
+void testOptionalGrowthKeepsRecoveryThroughCancellation() {
+  test::EngineHarness h({.pages = 2048,
+                         .extentPages = 256,
+                         .memory = test::FakeMemory::Config{},
+                         .timing = &test::k35BStudio18G,
+                         .shape = test::commandShape(8192, 1, true)});
+  auto submit = [&](uint64_t id, uint32_t rows, uint32_t token) {
+    auto r = h.request(id, std::vector<uint32_t>(rows, token));
+    r.deadlineMilliseconds = 1e9;
+    h.engine.submit(std::move(r));
+  };
+  submit(1, 2017, 7);
+  h.runUntilIdle();
+  const auto start = h.commands().size();
+  // Budget two extents and three snapshots. A different warm prefix
+  // forces reclaim when the second command asks for its optional tail.
+  h.model.reservationObserver = [&] {
+    if (h.memory->held("limit"))
+      return;
+    const auto need = 512 * 4096 - h.storage.allocatedBytes() + 3 * 64 + 32;
+    h.memory->hold("limit", h.governor->snapshot().headroomBytes - need);
+  };
+  // A 4096-row chunk needs a full chunk past the 12288 checkpoint
+  // to plan it. The second 8192-row command then tries optional growth.
+  submit(2, 17000, 1);
+  h.runUntil([&] { return h.commands().size() == start + 2 && h.engine.commandInFlight(); },
+             "the second command did not launch");
+  require(h.commands().back().rows.front() == 8192, "the second command was cut");
+  h.engine.cancel(2, h.now());
+  h.runUntilIdle();
+  h.model.reservationObserver = nullptr;
+  h.memory->release("limit", h.memory->held("limit"));
+  submit(3, 17000, 1);
+  h.runUntilIdle();
+  require(h.events.starts.back() == 8192 && h.events.failedCount == 0,
+          "optional growth evicted the last recoverable checkpoint before cancellation");
+}
+
 // A capture refused at a boundary inside a lane's command cuts the command there
 // (LaneShape::rowCap), and the next command goes on from the boundary: a group of
 // 7000 rows crosses its checkpoint at 4096, which the model refuses.
@@ -1634,6 +1672,7 @@ std::span<const test::TestCase> commandsTests() {
       {"testAnEndedLaneLeavesAStartResident", testAnEndedLaneLeavesAStartResident},
       {"testShortTurnsBetweenStreamedGroups", testShortTurnsBetweenStreamedGroups},
       {"testALaneJoinsWithTheRowsThatSpareItACommand", testALaneJoinsWithTheRowsThatSpareItACommand},
+      {"testOptionalGrowthKeepsRecoveryThroughCancellation", testOptionalGrowthKeepsRecoveryThroughCancellation},
       {"testACaptureCutReplansWithARowCap", testACaptureCutReplansWithARowCap},
       {"testARowCapEndsWithItsTick", testARowCapEndsWithItsTick},
       {"testAPartialAdmissionReplansWithoutTheDeniedLane", testAPartialAdmissionReplansWithoutTheDeniedLane},

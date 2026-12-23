@@ -1201,9 +1201,12 @@ bool Engine::admit(Request &active, double now) {
   // that resumes, or one that waits for a restore. As for its lane, beside
   // a resident request its pages wait for the host.
   Allocation<TokenAdmission> kv;
+  const uint64_t workEnd = resuming && active.kvMode == KvMode::Resident
+                               ? active.resumeKvTargetTokens
+                               : uint64_t{resumeBoundary} + 1;
   if (lookup.state)
-    kv = allocate([&] { return cache_.restoreRequest(requestId, lookup, heldPages(active)); }, spec,
-                  Refusal::Waits);
+    kv = allocate([&] { return cache_.restoreRequest(requestId, lookup, heldPages(active), workEnd); },
+                  spec, Refusal::Waits);
   const bool restoring =
       lookup.state && (!lookup.state->state()->residentBytes() ||
                        cache_.kvRestoreStatus(requestId) == KvRestoreStatus::Pending);
@@ -1214,11 +1217,7 @@ bool Engine::admit(Request &active, double now) {
     // at once. A Spill lane takes the first work's page, as a start that
     // waits for its restore does: its replay takes Full pages a command at a
     // time (prepare), written through as its output's were.
-    const auto workEnd = [&] {
-      return resuming && active.kvMode == KvMode::Resident ? active.resumeKvTargetTokens
-                                                           : uint64_t{resumeBoundary} + 1;
-    };
-    kv = allocate([&] { return cache_.ensureTokens(requestId, workEnd(), resumeBoundary, heldPages(active)); },
+    kv = allocate([&] { return cache_.ensureTokens(requestId, workEnd, resumeBoundary, heldPages(active)); },
                   spec, Refusal::Waits);
   }
   if (!kv.admission.granted()) {
@@ -1906,7 +1905,7 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
     item.requestId = active.request.id;
     item.logicalPosition = prefill ? scheduled.promptOffset : active.exactTokens.size();
     item.tokenCount = scheduled.tokenCount;
-    setPageTable(item, cache_.cutPageTable(active.request.id));
+    setPageTable(item, cache_.cutPageTable(active.request.id, item.logicalPosition, item.tokenCount));
     if (prefill)
       item.inputTokens =
           std::span<const uint32_t>(active.exactTokens)

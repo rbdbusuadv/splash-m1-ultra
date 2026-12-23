@@ -433,9 +433,16 @@ void Cache::leavePassedUnits(Request &active) {
     }
 }
 
-PageTableView Cache::cutPageTable(uint64_t requestId) {
+PageTableView Cache::cutPageTable(uint64_t requestId, uint64_t position, uint32_t rows) {
   Request &active = request(requestId);
   leavePassedUnits(active);
+  // A shortened prefill first touches this block if its tail fits in these
+  // rows. Never clear a block whose beginning an earlier command wrote.
+  const uint64_t end = position + rows, block = end / KvCache::pageTokens, tail = end % KvCache::pageTokens;
+  if (tail && tail <= rows && block < active.unclearedEnd) {
+    pool_.clearPage(active.pages[block]);
+    for (const auto &table : active.windows) pool_.clearPage(table[block]);
+  }
   if (active.dirtyFrom) {
     ++active.revision;
     active.firstChanged = *active.dirtyFrom;
@@ -674,10 +681,10 @@ TokenAdmission Cache::ensureTokens(uint64_t requestId, uint64_t tokenCount,
   const TokenAdmission admission = admitPages(count * blockPages, acquired, kv::PageForm::Full, kept);
   if (!admission.granted())
     return admission;
-  const uint64_t written = std::min(writtenTokens, tokenCount);
-  for (uint32_t index = 0; index < acquired.size(); ++index)
-    if (uint64_t{previousSize + index / blockPages + 1} * KvCache::pageTokens > written)
-      pool_.clearPage(acquired[index]);
+  const auto full = static_cast<uint32_t>(std::min(writtenTokens, tokenCount) / KvCache::pageTokens);
+  if (full > previousSize) active.unclearedEnd = full;
+  for (uint32_t index = (std::max(full, previousSize) - previousSize) * blockPages; index < acquired.size(); ++index)
+    pool_.clearPage(acquired[index]);
   for (uint32_t block = 0; block < count; ++block) {
     active.pages.push_back(acquired[block * blockPages]);
     for (uint32_t table = 0; table < active.windows.size(); ++table)
@@ -3879,7 +3886,7 @@ void Cache::checkInvariants() const {
 // states promoted back into RAM.
 
 TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &lookup,
-                                     std::array<uint32_t, kv::kPageForms> held) {
+                                     std::array<uint32_t, kv::kPageForms> held, uint64_t workEnd) {
   Request &active = request(requestId);
   if (!active.pages.empty() || !active.cachedBlocks.empty()) {
     throw std::logic_error("restore target already owns KV pages");
@@ -3905,24 +3912,38 @@ TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &look
   // page, and in the window each block's unit where it holds none: a
   // disk-only block's, which it holds while its restore fills it, or the
   // lane's own, into which a resident block's window part is read.
-  const auto restoredPages = [&](uint32_t position) {
-    const uint64_t block = chain.blocks[position];
-    return (chain.pages[position] == KvCache::noPage ? 1 : 0) +
-           (position >= windowFrom && !kv_.holdsUnit(block) ? kv_.unitPages() : 0);
-  };
   std::array<uint32_t, kv::kPageForms> restored{};
   std::array<std::vector<uint32_t>, kv::kPageForms> taken;
   std::vector<uint32_t> unspilled;
+  bool readsWindow = false;
   for (uint32_t position = 0; position < chain.blocks.size(); ++position) {
     const uint32_t page = chain.pages[position];
     const uint64_t block = chain.blocks[position];
-    restored[static_cast<size_t>(restoredForm(position))] += restoredPages(position);
+    const auto window = position >= windowFrom && !kv_.holdsUnit(block) ? kv_.unitPages() : 0;
+    restored[static_cast<size_t>(restoredForm(position))] += (page == KvCache::noPage ? 1u : 0u) + window;
+    readsWindow |= window != 0;
     if (page != KvCache::noPage && !spills && pool_.form(page) == kv::PageForm::Index && !kv_.held(block) &&
              kv_.transfer(block) == KvCache::Transfer::None)
       unspilled.push_back(page);
   }
   if (std::ranges::any_of(restored, [](uint32_t pages) { return pages != 0; }) && !tier_)
     throw std::logic_error("disk-only KV block without a disk tier");
+  // Releasing the lane can drop its restored window units, even those
+  // read with their base pages. Keep space for the lane's first work so
+  // refusing it cannot force a retry to read the same window again.
+  const auto withWork = [&](uint32_t pages) {
+    if (!readsWindow || !workEnd)
+      return pages;
+    const uint64_t blocks = (workEnd - 1) / KvCache::pageTokens + 1;
+    if (blocks <= restoredBlocks)
+      return pages;
+    constexpr uint32_t limit = std::numeric_limits<uint32_t>::max();
+    const uint64_t extra = blocks - restoredBlocks;
+    return extra > (limit - pages) / kv_.blockPages()
+               ? limit : pages + static_cast<uint32_t>(extra) * kv_.blockPages();
+  };
+  auto &full = held[static_cast<size_t>(kv::PageForm::Full)];
+  full = withWork(full);
   // All or nothing: pages one admission took go back when the next fails,
   // and the refusal names the free pages of every form the attempt takes
   // (beyond those held), which the room made for it keeps: their extents,
@@ -3943,9 +3964,12 @@ TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &look
     const auto each = static_cast<size_t>(form);
     if (!restored[each])
       continue;
-    if (const TokenAdmission admission = admitPages(restored[each], taken[each], form, held[each]);
-        !admission.granted())
+    if (TokenAdmission admission = admitPages(restored[each], taken[each], form, held[each]);
+        !admission.granted()) {
+      if (form == kv::PageForm::Full)
+        admission.additionalPages = withWork(admission.additionalPages);
       return refused(admission);
+    }
   }
   if (!unspilled.empty()) {
     const KvPageMoveResult moved =

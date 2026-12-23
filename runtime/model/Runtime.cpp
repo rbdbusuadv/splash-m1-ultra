@@ -2175,7 +2175,7 @@ struct Runtime::Impl {
   // their tokens and RoPE positions, and the draft positions of the rows the
   // DFlash2 draft captures.
   std::vector<PrefillChunk> preparePrefill(std::span<const ModelBatchItem> items,
-                                           std::array<Request *, kLaneCount> &entries) {
+                                           std::array<Request *, kLaneCount> &entries, bool begins) {
     std::vector<PrefillChunk> chunks(1);
     // A chunk holds kPrefillRows rows, but a command the Neural Engine's
     // split takes ends its first at its first step's rows, which its
@@ -2223,6 +2223,7 @@ struct Runtime::Impl {
         // A next part starts from the lengths a commit of this part's rows
         // would leave; the completion folds the last part's (prefillAsync).
         if (offset < item.tokenCount) {
+          if (begins) part.clearSplitTail(kvPages, end);
           lengths.targetTokens = partEnd;
           for (const DispatchDraftCaptureSpan &span : sequence.captures)
             lengths = advanceDraftContext(lengths, partEnd, span.absoluteBegin, span.absoluteEnd, span.resetDraftState,
@@ -2551,7 +2552,7 @@ struct Runtime::Impl {
                                     std::array<Request *, kLaneCount> &entries, SpilledKvReads &reads,
                                     QwenPrefillLayers layers) {
     const bool begins = !layers.first, ends = layers.end == geometry.target.layers;
-    const std::vector<PrefillChunk> chunks = preparePrefill(items, entries);
+    const std::vector<PrefillChunk> chunks = preparePrefill(items, entries, begins);
     const uint32_t lanes = static_cast<uint32_t>(items.size());
     // Each lane's parts, (chunk, sequence) in order.
     std::array<std::vector<std::pair<uint32_t, uint32_t>>, kLaneCount> parts;
