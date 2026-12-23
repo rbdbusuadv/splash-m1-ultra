@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <cstdlib>
 #include <initializer_list>
 #include <iostream>
 #include <optional>
@@ -2338,6 +2339,55 @@ void ultraQ4KPrefillDispatch(metal::MetalBackend &backend) {
   check(gpu(7, 48, StepKind::Decode), 1024, LinearEpilogue::None, "gguf_prefill_mma_q4k_a", bytes);
 }
 
+// Run the test both with and without SPLASH_MUSE_ACCELERATE=1.
+// The large shapes allocate shared buffers but only encode the graph.
+void ultraCpuShare(metal::MetalBackend &backend) {
+  constexpr uint32_t rows = 2048;
+  const Linear ultra = gpu(7, 48);
+  const char *flag = std::getenv("SPLASH_MUSE_ACCELERATE");
+  const bool enabled = flag && std::string_view(flag) == "1";
+  require(!museCpuColumns(6656, 8192, rows) && !museCpuColumns(6656, 19968, 1024),
+          "only full FFN chunks can use the CPU path");
+  for (const uint32_t k : {6656u, 19968u}) {
+    const uint32_t n = k == 6656 ? 19968 : 6656;
+    const uint32_t side = k == 6656 ? 3072 : 1024;
+    require(museCpuColumns(k, n, rows) == (enabled ? side : 0), "M1 Ultra CPU width selection");
+    if (!enabled) continue;
+    const Projection projection(n, k, BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, n, k)}});
+    const uint64_t need = uint64_t{k} * ((n - side) * 2 + rows * 8 + side * 4) + uint64_t{side} * rows * 4;
+    require(ultra.scratchSize(projection.shape(), rows).partials >= need, "insufficient CPU/GPU scratch bound");
+    const auto shared = test::sharedBuffer(backend, need);
+    const auto input = test::sharedBuffer(backend, uint64_t{rows} * k * 2);
+    const auto output = test::sharedBuffer(backend, uint64_t{rows} * n * 2);
+    for (auto ep : {LinearEpilogue::None, LinearEpilogue::UpWithGate}) {
+      if (ep == LinearEpilogue::UpWithGate && k != 6656) continue;
+      const auto plan = Linear::plan({{n, k}, rows, ep}, {.tile = LinearTile::GgufPrefill, .mmaPrefill = true},
+                                     FloatOutput::BFloat16);
+      for (bool fit : {true, false}) {
+        const LinearBuffers buffers{.input = input, .output = output,
+                                    .gateScratch = allocate(backend, plan.gateScratchBytes()),
+                                    .scratch = {.partials = shared.view(0, fit ? need : need - 128)}};
+        metal::CommandGraph graph;
+        (void)ultra.add(graph, buffers, projection, plan);
+        const auto command = graph.command();
+        const auto &ops = command.dispatches;
+        if (!fit) {
+          require(ops.size() == 3 && command.events.empty(), "short scratch must select GPU-only");
+          continue;
+        }
+        require(ops.size() == 6 && ops[0].pipelineName == "muse_cpu_input" &&
+                    ops[1].pipelineName == "muse_cpu_weights" && ops[4].threadgroups.y == (n - side) / 256 &&
+                    ops[5].pipelineName == "muse_cpu_output" && ops[5].threadgroups.x == side / 128,
+                "wrong hybrid projection grids");
+        require(command.events.size() == 1 && command.events[0].before == 2 && command.events[0].beside == 3 &&
+                    command.events[0].writes.size() == 1 &&
+                    command.events[0].writes[0].sizeBytes() == uint64_t{rows} * side * 4,
+                "CPU result buffer and host step must cover only their slice");
+      }
+    }
+  }
+}
+
 // Leading-input views and non-Apple7/8 devices refuse split GgufPrefill dispatches; Apple7/8 encodes
 // gguf_prefill_mma_split_* with its 3D grid.
 void apple7PrefillSplitDispatch(metal::MetalBackend &backend) {
@@ -2420,6 +2470,7 @@ int main(int argc, char **argv) {
     leadingInputViews(backend);
     apple7PrefillSplitDispatch(backend);
     ultraQ4KPrefillDispatch(backend);
+    ultraCpuShare(backend);
     registerTileExtents(backend);
     registerSplitUnits(backend);
     std::cout << "Linear plans: PASS\n";

@@ -208,7 +208,7 @@ $(HOST_STEP_LIB): $(HOST_STEP_SOURCE) | $(BUILD)
 
 ENGINE_BUILD := $(BUILD)/engine
 ENGINE_LIBRARY := $(ENGINE_BUILD)/libsplash.a
-ENGINE_LINKFLAGS := -framework Foundation -framework Metal -framework IOKit \
+ENGINE_LINKFLAGS := -framework Accelerate -framework Foundation -framework Metal -framework IOKit \
 	-framework IOSurface
 ENGINE_DEPFLAGS := -MMD -MP
 # Configuration belongs to each successful output, not to a shared timestamp:

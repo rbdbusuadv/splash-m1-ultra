@@ -189,6 +189,39 @@ kernel void gguf_prefill_mma_q4k_full_g(GGUF_PREFILL_MMA_BUFFERS(bfloat), device
   q4k_full_tile<EpUpWithGate>(input, w0, w1, meta, output, aux, p, group, simd_lane, simd_group, stage, tl);
 }
 
+// Inputs in the K order of Apple's 8x8 matrix tiles.
+kernel void muse_cpu_input(device const bfloat *input [[buffer(0)]], device float2 *dest [[buffer(1)]],
+                   constant GgufPrefillParams &p [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]],
+                   uint lane [[thread_index_in_threadgroup]]) {
+  uint pos=group.y*p.input_size+group.x*256+lane/4*32;
+  uint c=lane%4;
+  auto lo=*reinterpret_cast<device const bfloat4 *>(input+pos+c*4);
+  auto hi=*reinterpret_cast<device const bfloat4 *>(input+pos+c*4+16);
+#pragma unroll
+  for(uint j=0;j<4;++j)dest[pos/2+j*4+c]=float2(float(lo[j]),float(hi[j]));
+}
+kernel void muse_cpu_weights(device uchar *weights [[buffer(0)]], device uchar *meta [[buffer(1)]],
+                   device float2 *dest [[buffer(2)]], constant GgufPrefillParams &p [[buffer(3)]],
+                   uint2 group [[threadgroup_position_in_grid]], uint col [[thread_index_in_threadgroup]]) {
+  using F=FmtQ4K;
+  threadgroup half2 tl[1];
+  const uint block=group.y*(p.input_size/32)+group.x;
+  const uint pos=(group.y*64+col)*(p.input_size/2)+group.x*16;
+  const auto raw=F::load(weights+(block*64+col)*F::P0,nullptr);
+  const auto hdr=F::loadMeta(meta + (block / F::MetaGroups * 64 + col) * F::MetaBytes);
+  dequant32_chunks<F>(raw,hdr,ushort(group.x%F::MetaGroups),tl,[&](ushort c, half4 lo, half4 hi){
+#pragma unroll
+    for(uint j=0;j<4;++j)dest[pos+j*4+c]=float2(float(lo[j]),float(hi[j]));
+  });
+}
+kernel void muse_cpu_output(device const float *input [[buffer(0)]], device bfloat *output [[buffer(1)]],
+                   device const bfloat *aux [[buffer(2)]], constant GgufPrefillParams &p [[buffer(3)]],
+                   uint2 at [[thread_position_in_grid]]) {
+  const uint index=at.y*p.out_stride+p.out_offset+at.x;
+  float v=input[at.y*p.input_size+at.x];
+  output[index] = p.rows ? gguf_epilogue<EpUpWithGate>(v,aux,index) : bfloat(v);
+}
+
 // A 32-row input block is shared by all its column tiles. Widen each
 // bfloat exactly once, using the original load_inputs lane map. A float4
 // contains two rows at two successive MMA steps. The second pair of

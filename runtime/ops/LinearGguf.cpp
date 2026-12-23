@@ -3,6 +3,9 @@
 // kernels/decode/linear_gguf_column.metal); KernelSelection.cpp picks the plans.
 #include "Linear.hpp"
 
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
+
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/Trellis.h"
@@ -658,16 +661,50 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     const uint64_t inputBytes = uint64_t{k} * w.rows * sizeof(float);
     if (fullQ4K && w.rows >= 1024 && colTiles >= 4 && colTiles % 4 == 0 && s.outputSize <= 19968 &&
         b.scratch.partials.sizeBytes() >= weightBytes + inputBytes) {
-      const auto weights = b.scratch.partials.view(0, weightBytes);
-      const auto inputs = b.scratch.partials.view(weightBytes, inputBytes);
-      graph.add("gguf_q4k_activations", {b.input, inputs}, params, {k / 32, w.rows / 32, 1},
-                {kMmaPrefillThreads, 1, 1});
-      graph.add("gguf_q4k_prepare", {s.plane0, s.meta, weights}, params,
-                {k / 32, colTiles, 1}, {GGUF_TILE_COLUMNS, 1, 1});
-      std::vector<metal::MetalBuffer> packed{inputs, weights, b.output};
-      if (epilogue == 'g') packed.push_back(epilogueInput(b, w.epilogue));
-      graph.add(std::string("gguf_q4k_prepared_") + epilogue, std::move(packed), params,
-                {rowTiles * 4, colTiles / 4, 1}, {kMmaPrefillThreads, 1, 1});
+      const auto runGpu = [&](uint32_t columns) {
+        const uint64_t bytes = uint64_t{k} * columns * sizeof(uint16_t);
+        const auto weights = b.scratch.partials.view(0, bytes);
+        const auto inputs = b.scratch.partials.view(bytes, inputBytes);
+        graph.add("gguf_q4k_activations", {b.input, inputs}, params, {k / 32, w.rows / 32, 1},
+                  {kMmaPrefillThreads, 1, 1});
+        graph.add("gguf_q4k_prepare", {s.plane0, s.meta, weights}, params,
+                  {k / 32, columns / GGUF_TILE_COLUMNS, 1}, {GGUF_TILE_COLUMNS, 1, 1});
+        std::vector<metal::MetalBuffer> packed{inputs, weights, b.output};
+        if (epilogue == 'g') packed.push_back(epilogueInput(b, w.epilogue));
+        graph.add(std::string("gguf_q4k_prepared_") + epilogue, std::move(packed), params,
+                  {rowTiles * 4, columns / 256, 1}, {kMmaPrefillThreads, 1, 1});
+      };
+      const uint32_t side = s.outputSize == n && !s.columnOffset ? museCpuColumns(k, n, w.rows) : 0;
+      const uint32_t columns = n - side;
+      const uint64_t sideBegin = uint64_t{k} * columns * sizeof(uint16_t) + inputBytes;
+      const uint64_t matrixBytes = uint64_t{k} * side * sizeof(float);
+      const uint64_t resultBytes = uint64_t{w.rows} * side * sizeof(float);
+      const auto &scratch = b.scratch.partials;
+      if (side && scratch.storage() == metal::BufferStorage::Shared &&
+          scratch.sizeBytes() >= sideBegin + inputBytes + matrixBytes + resultBytes) {
+        const auto x = scratch.view(sideBegin, inputBytes);
+        const auto a = scratch.view(sideBegin + inputBytes, matrixBytes);
+        const auto y = scratch.view(sideBegin + inputBytes + matrixBytes, resultBytes);
+        // A Q4_K block uses 16 payload bytes per 32 inputs and
+        // 16 metadata bytes per 256 inputs for each output column.
+        const auto offset = uint64_t{k} * columns;
+        const auto tail = s.plane0.view(offset / 2, uint64_t{k} * side / 2);
+        const auto meta = s.meta.view(offset / 16, uint64_t{k} * side / 16);
+        graph.add("muse_cpu_input", {b.input, x}, params, {k / 256, w.rows, 1}, {32, 1, 1});
+        graph.add("muse_cpu_weights", {tail, meta, a}, params, {k / 32, side / 64, 1}, {64, 1, 1});
+        graph.host([x, a, y, rows = w.rows, k, side] {
+          cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, rows, side, k, 1.0f,
+                      static_cast<const float *>(x.contents()), k, static_cast<const float *>(a.contents()), k,
+                      0.0f, static_cast<float *>(y.contents()), side);
+        }, {}, metal::HostStepGpu::Idle, {}, [&] { runGpu(columns); }, {y});
+        // Finish on the GPU to keep the same bfloat rounding and gated SiLU.
+        const auto aux = epilogue == 'g' ? epilogueInput(b, w.epilogue) : b.input;
+        graph.add("muse_cpu_output", {y, b.output, aux},
+                  GgufPrefillParams{side, uint32_t(epilogue == 'g'), n, columns},
+                  {side / 128, w.rows, 1}, {128, 1, 1});
+      } else {
+        runGpu(s.outputSize);
+      }
       continue;
     }
     const std::string kernel = fullQ4K ? std::string("gguf_prefill_mma_q4k_full_") + epilogue
