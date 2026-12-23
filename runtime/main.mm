@@ -351,7 +351,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
     MemoryGovernor::Scope start(governor, claim);
     const auto bytes = ResidentModel::requiredBytes(context, aneEnabled);
     const auto result = admit(bytes, [&] {
-      target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, aneEnabled);
+      target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, aneEnabled, admit);
     });
     if (!result) {
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +

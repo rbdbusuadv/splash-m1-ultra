@@ -4,6 +4,7 @@
 #include "model/NemoChonk.hpp"
 #include "model/WeightMemory.hpp"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -33,7 +34,7 @@ public:
   }
 
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                  bool aneEnabled);
+                  bool aneEnabled, metal::AllocationAdmission admit);
   ~ResidentDecoder() override;
 
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
@@ -48,8 +49,8 @@ public:
   std::unique_ptr<StateRestore> beginRestore(uint64_t, uint32_t, std::shared_ptr<const CompositeState>, bool,
                                              std::function<void()>) override;
   void setDraftContextPlan(uint64_t, DraftContextPlan) override {}
-  std::shared_ptr<StateReservation> reserveState(uint64_t, uint32_t, metal::AllocationFailure &) override { return {}; }
-  std::shared_ptr<const CompositeState> snapshot(uint64_t) override { return {}; }
+  std::shared_ptr<StateReservation> reserveState(uint64_t id, uint32_t tokens, metal::AllocationFailure &refusal) override;
+  std::shared_ptr<const CompositeState> snapshot(uint64_t id) override;
   uint64_t releaseIdleBuffer(bool) noexcept override { return 0; }
   std::optional<std::string> provideMask(uint64_t id, std::span<const uint32_t> words,
                                          std::span<const uint32_t> forced) override;
@@ -70,6 +71,13 @@ public:
 
 private:
   struct Sequence;
+  struct Replay;
+  std::shared_ptr<Replay> reserveReplay(uint64_t id, uint32_t tokens, metal::AllocationFailure &refusal);
+  // The cache owns each live snapshot. The weak slots cap outstanding copies
+  // without retaining buffers after an eviction or a cancelled command.
+  std::array<std::weak_ptr<Replay>, 3> replays_;
+  metal::MetalBackend &backend_;
+  metal::AllocationAdmission admit_;
   ModelTelemetry telemetry_;
   uint32_t pages_ = 0;
   bool allocated_ = false;

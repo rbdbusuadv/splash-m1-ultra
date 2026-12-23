@@ -760,27 +760,21 @@ void NemoChonkModel::allocateStateAndScratch() {
                                             config_.ssmKeyDim * sizeof(float),
                                         "nemochonk/gdp-ssm-state-" + std::to_string(i));
   }
-  const auto allocKv = [&](uint64_t bytes, std::string label) {
-    // Release KV buffers alongside weights when idle; every visible row is
-    // overwritten by the next request before it is read.
-    metal::MetalBuffer b = weightMemory_->storage().loadBuffer(
-        std::move(label), bytes, [](std::span<uint8_t>, const metal::MetalBuffer &) {});
-    stateBytes_ += b.allocatedBytes();
-    return b;
-  };
+  // Cached prefixes may outlive idle weight release. Keep their DSA pages
+  // in resident state with the same lifetime as the engine KV extent.
   for (size_t i = 0; i < dsaStates_.size(); ++i) {
     const uint64_t kvBlocks = config_.headDim / 128u;
-    dsaStates_[i].kCache = allocKv(uint64_t{totalPositions_} * config_.headDim,
+    dsaStates_[i].kCache = allocState(uint64_t{totalPositions_} * config_.headDim,
                                    "nemochonk/dsa-k-cache-" + std::to_string(i));
-    dsaStates_[i].kScales = allocKv(uint64_t{totalPositions_} * kvBlocks,
+    dsaStates_[i].kScales = allocState(uint64_t{totalPositions_} * kvBlocks,
                                     "nemochonk/dsa-k-scales-" + std::to_string(i));
-    dsaStates_[i].vCache = allocKv(uint64_t{totalPositions_} * config_.headDim,
+    dsaStates_[i].vCache = allocState(uint64_t{totalPositions_} * config_.headDim,
                                    "nemochonk/dsa-v-cache-" + std::to_string(i));
-    dsaStates_[i].vScales = allocKv(uint64_t{totalPositions_} * kvBlocks,
+    dsaStates_[i].vScales = allocState(uint64_t{totalPositions_} * kvBlocks,
                                     "nemochonk/dsa-v-scales-" + std::to_string(i));
-    dsaStates_[i].ikCache = allocKv(uint64_t{totalPositions_} * config_.idxDim,
+    dsaStates_[i].ikCache = allocState(uint64_t{totalPositions_} * config_.idxDim,
                                     "nemochonk/dsa-ik-cache-" + std::to_string(i));
-    dsaStates_[i].ikScales = allocKv(uint64_t{totalPositions_},
+    dsaStates_[i].ikScales = allocState(uint64_t{totalPositions_},
                                      "nemochonk/dsa-ik-scales-" + std::to_string(i));
   }
 
@@ -1010,6 +1004,36 @@ void NemoChonkModel::reset() {
   for (uint32_t i = 0; i < totalPages_; ++i) pages[i] = i;
   std::memset(dsaTopkScratch_.contents(), 0, dsaTopkScratch_.sizeBytes());
   position_ = 0;
+}
+
+uint64_t NemoChonkModel::stateSnapshotBytes() const noexcept {
+  uint64_t bytes = 0;
+  for (const GdpState &s : gdpStates_) bytes += s.convState.sizeBytes() + s.ssmState.sizeBytes();
+  return bytes;
+}
+
+void NemoChonkModel::captureState(std::span<uint8_t> dst) const {
+  if (dst.size() != stateSnapshotBytes()) throw std::invalid_argument("invalid NemoChonk capture storage");
+  for (const GdpState &s : gdpStates_) {
+    for (const auto *buffer : {&s.convState, &s.ssmState}) {
+      std::memcpy(dst.data(), buffer->contents(), buffer->sizeBytes());
+      dst = dst.subspan(buffer->sizeBytes());
+    }
+  }
+}
+
+void NemoChonkModel::restoreState(uint32_t boundary, std::span<const uint8_t> src) {
+  if (!boundary || boundary % kv::kPageTokens || boundary > options_.maxSeqLen || src.size() != stateSnapshotBytes())
+    throw std::invalid_argument("invalid NemoChonk restore boundary or storage");
+  for (GdpState &s : gdpStates_) {
+    for (auto *buffer : {&s.convState, &s.ssmState}) {
+      std::memcpy(buffer->contents(), src.data(), buffer->sizeBytes());
+      src = src.subspan(buffer->sizeBytes());
+    }
+  }
+  // resume() has reset the scratch buffers. Publish the matching position
+  // only after the entire recurrent state is in place.
+  position_ = boundary;
 }
 
 void NemoChonkModel::copyPage(uint32_t from, uint32_t to) {

@@ -25,9 +25,9 @@ public:
   bool ready() const noexcept override { return !pending || pending->ticket.ready(); }
 
   std::vector<ModelStepResult> wait() override {
-    double gpu = 0.0;
+    double gpu = priorGpuSeconds;
     if (pending) {
-      gpu = model.finishChunk(*pending).gpuSeconds;
+      gpu += model.finishChunk(*pending).gpuSeconds;
       pending.reset();
     }
     if (finish) finish(result);
@@ -48,6 +48,7 @@ public:
   NemoChonkModel &model;
   ModelTelemetry &telemetry;
   double started = awakeMilliseconds();
+  double priorGpuSeconds = 0.0;
   CommandSample timing;
   std::optional<NemoPendingCommand> pending;
   ModelStepResult result;
@@ -55,6 +56,25 @@ public:
 };
 
 } // namespace
+
+// KV pages already have a lifetime in the engine cache. Keep only the matching
+// recurrent tensors here, in FP32 and independent of the live sequence.
+struct ResidentDecoder::Replay final : StateReservation, CompositeState {
+  explicit Replay(NemoChonkModel &owner, metal::MetalBuffer storage)
+      : owner(owner), storage(std::move(storage)) {}
+
+  uint64_t bytes() const noexcept override { return storage.allocatedBytes(); }
+  void seal(uint32_t tokens) {
+    if (boundary || !tokens || tokens % kv::kPageTokens || tokens != owner.length())
+      throw std::logic_error("invalid resident state capture boundary");
+    owner.captureState({static_cast<uint8_t *>(storage.contents()), storage.sizeBytes()});
+    boundary = tokens;
+  }
+
+  NemoChonkModel &owner;
+  metal::MetalBuffer storage;
+  uint32_t boundary = 0;
+};
 
 struct ResidentDecoder::Sequence final {
   explicit Sequence(const ModelRequest &request)
@@ -201,8 +221,8 @@ struct ResidentDecoder::Sequence final {
 };
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                                 bool aneEnabled)
-    : pages_(NemoChonkModel::pageCount(context)),
+                                 bool aneEnabled, metal::AllocationAdmission admit)
+    : backend_(backend), admit_(std::move(admit)), pages_(NemoChonkModel::pageCount(context)),
       model_(backend, directory, NemoChonkModel::optionsForServing(context, aneEnabled)) {}
 
 ResidentDecoder::~ResidentDecoder() = default;
@@ -223,12 +243,12 @@ void ResidentDecoder::releaseExtent(uint32_t extent) {
 }
 
 void ResidentDecoder::copyPages(std::span<const kv::PageCopy> copies) {
-  if (!allocated_ || weightMemory().released()) throw std::logic_error("copy of a released target page");
+  if (!allocated_) throw std::logic_error("copy of a released target page");
   for (const auto &copy : copies) model_.copyPage(copy.from, copy.to);
 }
 
 void ResidentDecoder::clearPages(std::span<const uint32_t> pages) {
-  if (!allocated_ || weightMemory().released()) throw std::logic_error("clear of a released target page");
+  if (!allocated_) throw std::logic_error("clear of a released target page");
   for (const auto page : pages) model_.clearPage(page);
 }
 
@@ -285,9 +305,49 @@ void ResidentDecoder::end(uint64_t id) {
   sequences_.erase(id);
 }
 
-std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t, uint32_t, std::shared_ptr<const CompositeState>,
-                                                            bool, std::function<void()>) {
-  throw std::logic_error("a resident recurrent state cannot be restored from KV alone");
+std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t id, uint32_t boundary,
+                                                            std::shared_ptr<const CompositeState> state, bool,
+                                                            std::function<void()>) {
+  const auto *saved = dynamic_cast<const Replay *>(state.get());
+  if (active_ != id || !saved || &saved->owner != &model_ || !boundary || boundary != saved->boundary ||
+      boundary >= sequences_.at(id)->prefill)
+    throw std::logic_error("invalid resident state restore");
+  model_.restoreState(boundary, {static_cast<const uint8_t *>(saved->storage.contents()), saved->storage.sizeBytes()});
+  sequences_.at(id)->gpuArgmaxValid = false;
+  return {};
+}
+
+std::shared_ptr<ResidentDecoder::Replay> ResidentDecoder::reserveReplay(uint64_t id, uint32_t tokens,
+                                                                      metal::AllocationFailure &refusal) {
+  if (active_ != id || !tokens || tokens % kv::kPageTokens)
+    throw std::logic_error("invalid resident state reservation");
+  const auto slot = std::ranges::find_if(replays_, [](const auto &entry) { return entry.expired(); });
+  if (slot == replays_.end()) {
+    refusal = metal::AllocationFailure::EngineBudget;
+    return {};
+  }
+  const uint64_t bytes = model_.stateSnapshotBytes();
+  std::shared_ptr<Replay> state;
+  const auto result = admit_(bytes, [&] {
+    state = std::make_shared<Replay>(
+        model_, backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, "nemochonk/gdp-replay"));
+  });
+  refusal = result.failure;
+  if (!result) return {};
+  *slot = state;
+  return state;
+}
+
+std::shared_ptr<StateReservation> ResidentDecoder::reserveState(uint64_t id, uint32_t tokens,
+                                                               metal::AllocationFailure &refusal) {
+  return reserveReplay(id, tokens, refusal);
+}
+
+std::shared_ptr<const CompositeState> ResidentDecoder::snapshot(uint64_t id) {
+  metal::AllocationFailure refusal{};
+  auto state = reserveReplay(id, model_.length(), refusal);
+  if (state) state->seal(model_.length());
+  return state;
 }
 
 std::optional<std::string> ResidentDecoder::provideMask(uint64_t id, std::span<const uint32_t> words,
@@ -311,17 +371,46 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     const bool last = model_.length() + item.tokenCount == s.prefill;
     const PrefillLane lane{model_.length(), item.tokenCount};
     step->timing.work = prefillWork({&lane, 1}, 0, 1);
-    s.gpuArgmaxValid = last;
-    step->pending = model_.submitChunk(item.inputTokens, last, item.pageTable, std::move(completion), s.allowMask());
-    if (last && !s.scoreTokens.empty()) {
-      step->finish = [this, &s](ModelStepResult &r) {
-        const auto logits = model_.logits();
-        for (uint32_t token : s.scoreTokens) r.scoreLogits.push_back(logits[token]);
-        r.finished = true;
-      };
-    } else if (last && s.constrained && s.mask.empty()) {
-      result.nextDecodeStage = DecodeStage::ApplyInitialMask;
+    // A scheduler chunk can cross a page-aligned replay boundary. Finish
+    // only the prefix up to that boundary before copying the recurrent state.
+    // Keep all copies private to this ticket until the whole step commits.
+    const uint32_t end = model_.length() + item.tokenCount;
+    uint32_t consumed = 0;
+    std::shared_ptr<Replay> tail;
+    for (const auto &capture : item.stateCaptures) {
+      auto state = std::dynamic_pointer_cast<Replay>(capture.reservation);
+      if (!state || &state->owner != &model_ || state->boundary || tail ||
+          capture.tokens <= model_.length() || capture.tokens > end)
+        throw std::logic_error("invalid resident prefill capture");
+      if (capture.tokens == end) {
+        tail = std::move(state);
+        continue;
+      }
+      const uint32_t rows = capture.tokens - model_.length();
+      auto part = model_.submitChunk(item.inputTokens.subspan(consumed, rows), false, item.pageTable);
+      step->priorGpuSeconds += model_.finishChunk(part).gpuSeconds;
+      consumed += rows;
+      state->seal(capture.tokens);
+      result.capturedStates.push_back(std::move(state));
     }
+    s.gpuArgmaxValid = last;
+    step->pending = model_.submitChunk(item.inputTokens.subspan(consumed), last, item.pageTable,
+                                       std::move(completion), s.allowMask());
+    const bool score = last && !s.scoreTokens.empty();
+    if (tail || score) {
+      step->finish = [this, &s, score, end, tail = std::move(tail)](ModelStepResult &r) {
+        if (tail) {
+          tail->seal(end);
+          r.capturedStates.push_back(tail);
+        }
+        if (score) {
+          const auto logits = model_.logits();
+          for (uint32_t token : s.scoreTokens) r.scoreLogits.push_back(logits[token]);
+          r.finished = true;
+        }
+      };
+    }
+    if (last && !score && s.constrained && s.mask.empty()) result.nextDecodeStage = DecodeStage::ApplyInitialMask;
     return step;
   }
   if (s.constrained && s.mask.empty()) throw std::logic_error("target decode without a mask");

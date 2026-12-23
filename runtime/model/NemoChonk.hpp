@@ -137,6 +137,12 @@ public:
   // Reset all recurrent GDP states and page table to position 0.
   void reset();
 
+  // Only between completed chunks. The engine retains KV pages separately
+  // and supplies the matching page table on the next submitChunk.
+  [[nodiscard]] uint64_t stateSnapshotBytes() const noexcept;
+  void captureState(std::span<uint8_t> dst) const;
+  void restoreState(uint32_t boundary, std::span<const uint8_t> src);
+
   // Paged KV management for Splash's resident server path.
   void copyPage(uint32_t from, uint32_t to);
   void clearPage(uint32_t page);
