@@ -1,6 +1,6 @@
 # Splash for M1 Ultra
 
-> **Review build.** This branch carries selected fixes from [Paperniuk 1.9.1-m1](https://github.com/paperniuk/splash/tree/1.9.1-m1) on top of `m1-ultra`. The historical performance figures further down describe earlier builds. No additional speed changes have qualified yet.
+> **Review build.** This branch carries selected fixes from [Paperniuk 1.9.1-m1](https://github.com/paperniuk/splash/tree/1.9.1-m1) on top of `m1-ultra`. The historical performance figures further down describe earlier builds. All four speed experiments are excluded from this branch.
 
 ## Changes for review
 
@@ -16,16 +16,50 @@ In a two-turn test with simulated tool output, the client received exactly one t
 
 **Open test gaps.** At 4,096 prefill rows, the engine suite had 501 passes and the same 70 failures as the 499-pass control. A separate 2,048-row diagnostic with an adjusted cancellation fixture passed 571 tests. A tight-memory relaunch case for another model also failed on both builds. The 4,096-row behaviour still needs review before release.
 
-### Preliminary Qwen4 results at 128K
+### Qwen4 review results at 128K
 
-One fresh start per build used the [128K protocol](docs/m1-ultra.md#reproduce-the-128k-input). Both calls returned 128 tokens. Each peaked at 25.27 GiB. The responses changed between builds. The cached follow-ups each reused 131,040 tokens and are timed separately.
+**The branch retains the fixes only.** None of the four performance patches improved on the historical [M1 Ultra results](docs/m1-ultra.md) without a trade-off. Filtering the final layer saved 0.40 seconds per request, but generation fell from 133.05 to 123.03 tokens/s. The Metal allocation change had the highest median generation speed of the four experiments at 129.52 tokens/s.
 
-| Build | Prefill tokens/s | Generated tokens/s | First token | Wall time | Accepted / proposed | Cycles | Cached wall time |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Unchanged control | 1,317.62 | 125.29 | 99.477 s | 100.547 s | 101 / 187 | 27 | 1.378 s |
-| Fixes only | 1,317.15 | 119.03 | 99.512 s | 100.634 s | 99 / 193 | 29 | 1.413 s |
+Each row reports medians for Qwen4 Unbound oQ45 on the 48-core M1 Ultra with 64 GiB of memory. Each experiment adds one patch to the fixes. The unchanged control uses the earlier tuned build.
 
-One separate trial that skipped unused final-layer expert groups reached 1,324.37 prefill and 122.82 generated tokens/s. It matched the fixes-only completion. That trial falls short of the historical generation rate and needs replication. Its code is excluded from this branch.
+| Build | Runs | Prefill tokens/s | Generated tokens/s | First token | Wall time | Cached wall time |
+|---|---:|---:|---:|---:|---:|---:|
+| Unchanged control | 2 | 1,317.92 | 126.52 | 99.455 s | 100.516 s | 1.372 s |
+| Fixes only | 4 | 1,318.17 | 121.63 | 99.436 s | 100.559 s | 1.375 s |
+| Final-layer expert groups | 2 | 1,324.40 | 123.03 | 98.968 s | 100.056 s | 1.409 s |
+| Apple7 block selection | 2 | 1,319.24 | 122.24 | 99.355 s | 100.453 s | 1.385 s |
+| Metal allocation retention | 2 | 1,318.23 | 129.52 | 99.431 s | 100.468 s | 1.366 s |
+| Attention split reduction | 2 | 1,318.92 | 129.31 | 99.379 s | 100.417 s | 1.365 s |
+
+All 14 fresh starts used the [same 131,072-token input](docs/m1-ultra.md#reproduce-the-128k-input), a fresh cache salt, 128 greedy outputs, NVFP4 KV, FP32 state, automatic DFlash2 verification and one request at a time. The context limit was 524,288 tokens. Each cold request peaked at 25.27 GiB. The separate follow-ups reused 131,040 tokens. No completed trial showed swap growth or thermal pressure.
+
+The unchanged build also generated more slowly than in the historical comparison. It reproduced the original answer and took 27 verification cycles in both runs. The four fixes-only runs took 28 or 29 cycles and produced a different answer. All four experiments matched the fixes-only output on both requests.
+
+In a separate diagnostic, the original build with only the RoPE correction and its cache format update reproduced both changed answers with disk caching disabled. This narrows down the output change. One run cannot isolate the cause of the timing differences.
+
+<details>
+<summary>Individual 128K runs and limitations</summary>
+
+| Run | Build | Prefill tokens/s | Generated tokens/s | First token | Wall time | Accepted / proposed | Cycles | Cached wall time |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | Unchanged control | 1,317.62 | 125.29 | 99.477 s | 100.547 s | 101 / 187 | 27 | 1.378 s |
+| 2 | Fixes only | 1,317.15 | 119.03 | 99.512 s | 100.634 s | 99 / 193 | 29 | 1.413 s |
+| 3 | Final-layer expert groups | 1,324.37 | 122.82 | 98.970 s | 100.058 s | 100 / 187 | 28 | 1.408 s |
+| 4 | Apple7 block selection | 1,318.87 | 119.20 | 99.383 s | 100.510 s | 99 / 193 | 29 | 1.413 s |
+| 5 | Apple7 block selection | 1,319.61 | 125.28 | 99.327 s | 100.395 s | 100 / 202 | 28 | 1.358 s |
+| 6 | Final-layer expert groups | 1,324.42 | 123.24 | 98.966 s | 100.053 s | 100 / 187 | 28 | 1.409 s |
+| 7 | Fixes only | 1,318.22 | 113.81 | 99.432 s | 100.604 s | 100 / 203 | 28 | 1.363 s |
+| 8 | Unchanged control | 1,318.22 | 127.75 | 99.432 s | 100.486 s | 101 / 187 | 27 | 1.366 s |
+| 9 | Metal allocation retention | 1,318.33 | 128.77 | 99.423 s | 100.464 s | 100 / 187 | 28 | 1.366 s |
+| 10 | Metal allocation retention | 1,318.13 | 130.27 | 99.438 s | 100.472 s | 100 / 187 | 28 | 1.366 s |
+| 11 | Fixes only | 1,318.15 | 124.22 | 99.437 s | 100.514 s | 99 / 193 | 29 | 1.375 s |
+| 12 | Attention split reduction | 1,318.77 | 129.31 | 99.390 s | 100.428 s | 100 / 187 | 28 | 1.363 s |
+| 13 | Attention split reduction | 1,319.06 | 129.31 | 99.368 s | 100.405 s | 100 / 187 | 28 | 1.366 s |
+| 14 | Fixes only | 1,318.18 | 124.78 | 99.435 s | 100.507 s | 99 / 193 | 29 | 1.374 s |
+
+The first three starts preceded a long interruption. We excluded interrupted attempts and resumed when the GPU was idle. The first comparison for block selection crosses that gap. Its median wall time was within 0.002 seconds of the historical median. The two fixes-only controls around the allocation tests differed by 8.75% in generation speed, so the apparent improvement over those controls is inconclusive. Attention reduction saved under 0.04 seconds against the historical median, within the measured variation. These results measure one synthetic coding prompt.
+
+</details>
 
 ## Earlier 128K measurements
 
