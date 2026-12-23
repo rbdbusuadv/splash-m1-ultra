@@ -16,6 +16,10 @@ On a 131,072-token input, the tuned build reached **1,318 prefill tokens/s** and
 
 The results are medians of two fresh starts per build, run in opposite orders. Each request used the same synthetic prompt and returned 128 greedy tokens. All four answers matched byte for byte. These numbers describe the full builds on one workload. [See measurements and controls](docs/m1-ultra.md).
 
+### Reproduce the Qwen4 128K benchmark
+
+Run `python3 dev/benchmarks/qwen4_128k.py` to verify the exact synthetic input offline. Use `--text` to read it or `--ids` to export all 131,072 token IDs. [Benchmark instructions](docs/m1-ultra.md#reproduce-the-128k-input) cover cold requests and cached follow-ups.
+
 ### What changed
 
 - Process up to 4,096 target rows per prefill chunk while preserving DFlash2's 2,048-token window. Split capture work at draft boundaries.

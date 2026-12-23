@@ -20,3 +20,28 @@ Both packages ran Qwen4-35B-A3B Unbound oQ45 with the Qwen4 DFlash2 draft on a 4
 5. Report individual results and medians. Recheck output equivalence when changing precision or positional encoding. A speed difference on a single prompt does not establish a general improvement.
 
 These measurements compare complete versions. They cannot separate changes inherited from the source fork from individual local optimisations. No speed claim here applies to other Apple GPU families.
+
+## Reproduce the 128K input
+
+The [standalone generator and runner](../dev/benchmarks/qwen4_128k.py) needs Python 3.10 or newer. Its default mode runs offline without a model, server or third-party dependencies. Run these commands from the checkout root.
+
+```sh
+python3 dev/benchmarks/qwen4_128k.py
+python3 dev/benchmarks/qwen4_128k.py --text > station-128k.txt
+python3 dev/benchmarks/qwen4_128k.py --ids > station-128k.json
+python3 -m unittest dev.tests.tools.test_qwen4_128k
+```
+
+The input contains 4,324 complete synthetic station reports and part of report 4,324. The first report is numbered zero. A 26-token instruction asks for a Python program with tests and comments. The original benchmark tokenised the reports and instruction separately, without a chat template. The JSON array is authoritative. Its SHA-256 is `58655876df2decfe1de7bbc04684114dc97fa9adf3bc77345ecc2d37a59a7fce`.
+
+### Measure a request
+
+Start a fresh, isolated Splash instance with the settings above, original weights, INT8 cached states, full GPU share and disk caching disabled. Set `BENCH_URL` to its HTTP origin with a numeric loopback address and explicit port. Set `BENCH_MODEL` to the name it serves. The runner reads an optional credential from `SPLASH_BENCH_KEY`. Keep credentials out of the repository.
+
+```sh
+python3 dev/benchmarks/qwen4_128k.py --run "$BENCH_URL" --model "$BENCH_MODEL" --follow-up
+```
+
+The runner checks the server settings, sends the pinned IDs to the completions endpoint with a fresh cache salt and rejects reuse on the first request. It prints JSON measurements, including an output checksum. The optional follow-up appends a 12-token instruction asking for totals per station and shares only that trial's salt. Read its timing separately.
+
+The runner leaves process management and monitoring to the operator. Check competing GPU work and swap separately, restart only the isolated instance between trials and reverse the build order. The prompt is reproducible. Automatic verification choices, output and timing can vary. Generating 128 tokens measures the beginning of a coding response and cannot establish long-context reasoning accuracy.
