@@ -97,8 +97,8 @@ void addDsaIndexerChunk(metal::CommandGraph &graph, const metal::MetalBuffer &iq
       graph.add("nemo_dsa_topk_decode_step", {topkScratch}, tp, {1, 1, 1}, {256, 1, 1});
     }
     const NemoDsaTopkPassParams gp{params.first_pos, params.top_k, groups, 0u};
-    graph.add("nemo_dsa_topk_decode_gather_gt", {scores, topkScratch, topk}, gp, {groups, 1, 1}, {256, 1, 1});
-    graph.add("nemo_dsa_topk_decode_gather_eq", {scores, topkScratch, topk}, gp, {groups, 1, 1}, {256, 1, 1});
+    graph.add("nemo_dsa_topk_decode_count", {scores, topkScratch}, gp, {groups, 1, 1}, {256, 1, 1});
+    graph.add("nemo_dsa_topk_decode_scatter", {scores, topkScratch, topk}, gp, {groups, 1, 1}, {256, 1, 1});
   } else {
     graph.add("nemo_dsa_indexer_topk", {scores, topk}, params, {params.q_rows, 1, 1}, {256, 1, 1});
   }

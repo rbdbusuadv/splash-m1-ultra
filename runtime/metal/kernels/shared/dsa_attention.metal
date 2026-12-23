@@ -511,10 +511,10 @@ kernel void nemo_dsa_indexer_topk(device const float *scores [[buffer(0)]],
 //   [2048]         : prefix
 //   [2049]         : prefix_mask
 //   [2050]         : rem
-//   [2051]         : out_count
-//   [2052 .. 2115] : tg_ties[0..63]
+//   [2051]         : reserved
+//   [2052 .. 2115] : packed per-group counts (winners, ties)
 constant constexpr uint kTopkStateBase = 2048u;
-constant constexpr uint kTopkTiesBase = 2052u;
+constant constexpr uint kTopkCountsBase = 2052u;
 
 // Pass 0/1/2 histogram across G threadgroups for q_rows=1 decode.
 // Uses 2-way replicated TG histograms (16 KiB -> 2 TGs/core on Apple7), coalesced float4 loads,
@@ -654,9 +654,8 @@ kernel void nemo_dsa_topk_decode_step(device uint *scratch [[buffer(0)]],
   const uint prefix = (p.pass == 0u) ? 0u : scratch[kTopkStateBase + 0u];
   const uint pmask = (p.pass == 0u) ? 0u : scratch[kTopkStateBase + 1u];
   const uint rem = (p.pass == 0u) ? p.top_k : scratch[kTopkStateBase + 2u];
-  if (p.pass == 0u && tid == 0u) {
-    scratch[kTopkStateBase + 3u] = 0u;
-  }
+  // Read the previous pass before the winning thread updates its state.
+  threadgroup_barrier(mem_flags::mem_device);
 
   if (before < rem && rem <= before + my_sum) {
     uint cum = before;
@@ -673,118 +672,89 @@ kernel void nemo_dsa_topk_decode_step(device uint *scratch [[buffer(0)]],
   }
 }
 
-// Multi-TG scatter of indices strictly > threshold + per-TG tie counts.
-// Grid: (groups, 1, 1), TG: (256, 1, 1).
-kernel void nemo_dsa_topk_decode_gather_gt(device const float *scores [[buffer(0)]],
-                                           device atomic_uint *scratch [[buffer(1)]],
-                                           device uint *topk_idx [[buffer(2)]],
-                                           constant NemoDsaTopkPassParams &p [[buffer(3)]],
-                                           uint group [[threadgroup_position_in_grid]],
-                                           uint tid [[thread_index_in_threadgroup]],
-                                           uint lane [[thread_index_in_simdgroup]],
-                                           uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup uint sg_totals[8];
-  threadgroup uint shared_base;
+// A scheduling-dependent atomic append changes the order of the subsequent
+// attention sum. Count each contiguous range first, then give it a fixed span.
+// The largest range is 1,048,576 / 64 = 16,384 keys. Each count fits 16 bits.
+kernel void nemo_dsa_topk_decode_count(device const float *scores [[buffer(0)]],
+                                      device uint *scratch [[buffer(1)]],
+                                      constant NemoDsaTopkPassParams &p [[buffer(2)]],
+                                      uint group [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint n = p.first_pos + 1u;
   if (n <= p.top_k || group >= p.groups) return;
-
-  const uint threshold = atomic_load_explicit(&scratch[kTopkStateBase + 0u], memory_order_relaxed);
+  const uint threshold = scratch[kTopkStateBase];
   const uint chunk = ((n + p.groups - 1u) / p.groups + 3u) & ~3u;
-  const uint s0 = min(n, group * chunk);
-  const uint s1 = min(n, s0 + chunk);
-
-  uint eq_local = 0u;
-  for (uint base = s0; base < s1; base += 256u) {
-    const uint idx = base + tid;
-    const bool valid = idx < s1;
-    const uint key = valid ? nemo_float_to_ordered(scores[idx]) : 0u;
-    const uint is_gt = (valid && key > threshold) ? 1u : 0u;
-    eq_local += (valid && key == threshold) ? 1u : 0u;
-
-    const uint sg_rank = simd_prefix_exclusive_sum(is_gt);
-    if (lane == 31u) sg_totals[sg] = sg_rank + is_gt;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint block_prefix = 0u;
-    uint chunk_total = 0u;
-    for (uint s = 0; s < 8u; ++s) {
-      if (s < sg) block_prefix += sg_totals[s];
-      chunk_total += sg_totals[s];
-    }
-    if (chunk_total > 0u) {
-      if (tid == 0u) {
-        shared_base = atomic_fetch_add_explicit(&scratch[kTopkStateBase + 3u], chunk_total, memory_order_relaxed);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (is_gt) {
-        const uint dst = shared_base + block_prefix + sg_rank;
-        if (dst < p.top_k) topk_idx[dst] = idx;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    } else {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+  const uint end = min(n, (group + 1u) * chunk);
+  uint packed = 0;
+  for (uint i = group * chunk + tid; i < end; i += 256u) {
+    const uint k = nemo_float_to_ordered(scores[i]);
+    packed += uint(k > threshold) + (uint(k == threshold) << 16);
   }
-
-  const uint sg_eq = simd_sum(eq_local);
-  if (lane == 0u) sg_totals[sg] = sg_eq;
+  threadgroup uint counts[8];
+  const uint subtotal = simd_sum(packed);
+  if (lane == 0) counts[sg] = subtotal;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0u) {
-    uint tot = 0u;
-    for (uint s = 0; s < 8u; ++s) tot += sg_totals[s];
-    atomic_store_explicit(&scratch[kTopkTiesBase + group], tot, memory_order_relaxed);
+  if (tid == 0) {
+    uint total = 0;
+    for (uint i = 0; i < 8; ++i) total += counts[i];
+    scratch[kTopkCountsBase + group] = total;
   }
 }
 
-// Multi-TG deterministic ascending-index scatter of ties (== threshold).
-// Grid: (groups, 1, 1), TG: (256, 1, 1).
-kernel void nemo_dsa_topk_decode_gather_eq(device const float *scores [[buffer(0)]],
-                                           device const uint *scratch [[buffer(1)]],
-                                           device uint *topk_idx [[buffer(2)]],
-                                           constant NemoDsaTopkPassParams &p [[buffer(3)]],
-                                           uint group [[threadgroup_position_in_grid]],
-                                           uint tid [[thread_index_in_threadgroup]],
-                                           uint lane [[thread_index_in_simdgroup]],
-                                           uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup uint sg_totals[8];
+// Emit in ascending logical position, including the lowest-index ties at
+// the cutoff. Earlier groups may use all the ties but never displace a winner.
+kernel void nemo_dsa_topk_decode_scatter(device const float *scores [[buffer(0)]],
+                                        device const uint *scratch [[buffer(1)]],
+                                        device uint *topk_idx [[buffer(2)]],
+                                        constant NemoDsaTopkPassParams &p [[buffer(3)]],
+                                        uint group [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint n = p.first_pos + 1u;
   if (n <= p.top_k || group >= p.groups) return;
-
-  const uint my_ties = scratch[kTopkTiesBase + group];
-  const uint rem = scratch[kTopkStateBase + 2u];
-  if (my_ties == 0u || rem == 0u) return;
-
-  uint before_ties = 0u;
-  for (uint g = 0; g < group; ++g) before_ties += scratch[kTopkTiesBase + g];
-  if (before_ties >= rem) return;
-
-  const uint threshold = scratch[kTopkStateBase + 0u];
-  const uint gt_total = scratch[kTopkStateBase + 3u];
+  const uint mine = scratch[kTopkCountsBase + group];
+  if (mine == 0u) return;
+  const uint threshold = scratch[kTopkStateBase];
+  const uint tieLimit = scratch[kTopkStateBase + 2u];
+  uint greater = 0, ties = 0;
+  // Unpack before summing across groups. A long all-zero row can have
+  // many more than 65,535 ties.
+  for (uint g = 0; g < group; ++g) {
+    const uint counts = scratch[kTopkCountsBase + g];
+    greater += counts & 65535u;
+    ties += counts >> 16;
+  }
+  const uint needed = (mine & 65535u) + min(mine >> 16, tieLimit - min(ties, tieLimit));
   const uint chunk = ((n + p.groups - 1u) / p.groups + 3u) & ~3u;
-  const uint s0 = min(n, group * chunk);
-  const uint s1 = min(n, s0 + chunk);
-
-  uint written = 0u;
-  for (uint base = s0; base < s1 && before_ties + written < rem; base += 256u) {
+  const uint end = min(n, (group + 1u) * chunk);
+  threadgroup uint totals[8];
+  uint emitted = 0;
+  for (uint base = group * chunk; base < end && emitted < needed; base += 256u) {
     const uint idx = base + tid;
-    const uint is_eq = (idx < s1 && nemo_float_to_ordered(scores[idx]) == threshold) ? 1u : 0u;
-    const uint sg_rank = simd_prefix_exclusive_sum(is_eq);
-    if (lane == 31u) sg_totals[sg] = sg_rank + is_eq;
+    const uint key = idx < end ? nemo_float_to_ordered(scores[idx]) : 0u;
+    const bool gt = idx < end && key > threshold;
+    const bool eq = idx < end && key == threshold;
+    const uint flags = uint(gt) + (uint(eq) << 16);
+    uint rank = simd_prefix_exclusive_sum(flags);
+    if (lane == 31u) totals[sg] = rank + flags;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint block_prefix = 0u;
-    uint chunk_total = 0u;
+    uint tile = 0;
     for (uint s = 0; s < 8u; ++s) {
-      if (s < sg) block_prefix += sg_totals[s];
-      chunk_total += sg_totals[s];
+      if (s < sg) rank += totals[s];
+      tile += totals[s];
     }
-    if (is_eq) {
-      const uint tie_pos = before_ties + written + block_prefix + sg_rank;
-      if (tie_pos < rem && gt_total + tie_pos < p.top_k) {
-        topk_idx[gt_total + tie_pos] = idx;
-      }
+    const uint previousTies = ties + (rank >> 16);
+    if (gt || (eq && previousTies < tieLimit)) {
+      const uint dst = greater + (rank & 65535u) + min(previousTies, tieLimit);
+      if (dst < p.top_k) topk_idx[dst] = idx;
     }
-    written += chunk_total;
+    const uint acceptedTies = min(tile >> 16, tieLimit - min(ties, tieLimit));
+    emitted += (tile & 65535u) + acceptedTies;
+    greater += tile & 65535u;
+    ties += tile >> 16;
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }

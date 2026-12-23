@@ -117,6 +117,37 @@ int main(int argc, char **argv) {
     }
     require(reproduced == cases.size(), "replaying an observed order changed attention");
     require(sortedOutputs.size() == 1, "stable order produced varying attention");
+    require(cases.size() == 1 && outputs.size() == 1 && cases.begin()->first == expected,
+            "ordered sparse decode changed across identical requests");
+    require(outputs == sortedOutputs, "sparse attention no longer follows logical position order");
+
+    // Compare the raw, unsorted output against a CPU oracle. Stress threshold
+    // ties spanning groups, partial tiles, and more than 65,535 equal scores.
+    for (uint32_t length : {2049u, 2303u, 2304u, 8191u, 65537u, N - 3, N}) {
+      for (uint32_t bins : {1u, 2u, 13u, 4095u}) {
+        auto *keys = static_cast<uint8_t *>(ik.contents());
+        std::memset(keys, 0, N * 128);
+        Ids hostScores(length), wanted(length);
+        std::iota(wanted.begin(), wanted.end(), 0u);
+        for (uint32_t i = 0; i < length; ++i) {
+          hostScores[i] = rng() % bins;
+          for (uint32_t bit = 0; bit < 12; ++bit)
+            if ((hostScores[i] >> bit) & 1u) keys[i * 128 + bit] = 0x38;
+        }
+        std::stable_sort(wanted.begin(), wanted.end(),
+                         [&](uint32_t a, uint32_t b) { return hostScores[a] > hostScores[b]; });
+        wanted.resize(Top);
+        std::sort(wanted.begin(), wanted.end());
+        CommandGraph select;
+        ops::resident::addDsaIndexerChunk(select, iq, ik, is, iw, scores, page, scratch, found,
+            NemoDsaIndexerParams{Rows, length - 1, length, Top, 4, 128, Stride, 8, 1.0f});
+        std::memset(found.contents(), 0xff, Top * 4);
+        (void)backend.submitCommandAsync(select.dispatches()).wait();
+        require(std::equal(wanted.begin(), wanted.end(), static_cast<uint32_t *>(found.contents())),
+                "decode keys differ from the ordered CPU reference");
+      }
+    }
+    std::cout << "28 ordered cutoff, tie and partial tile cases passed" << std::endl;
     std::cout << "runs=" << Reps << " sets_matching_CPU=" << Reps << " unique_raw_orders=" << cases.size()
               << " unique_raw_output_vectors=" << outputs.size()
               << " unique_sorted_output_vectors=" << sortedOutputs.size()
