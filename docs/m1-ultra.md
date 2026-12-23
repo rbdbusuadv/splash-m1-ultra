@@ -1,8 +1,8 @@
-# Qwen4 performance on the M1 Ultra
+# Qwen4 at 128K on the M1 Ultra
 
 ## 128K comparison
 
-Both packages ran Qwen4-35B-A3B Unbound oQ45 with the Qwen4 DFlash2 draft on a 48-core M1 Ultra with 64 GiB of unified memory. The baseline was Paperniuk Splash 1.8.2-m1. The tuned build starts at [PR #186](https://github.com/paperniuk/splash/pull/186) and includes the M1 Ultra changes in this branch.
+Both packages ran Qwen4-35B-A3B Unbound oQ45 with the Qwen4 DFlash2 draft on a 48-core M1 Ultra with 64 GiB of unified memory. The baseline was Paperniuk Splash 1.8.2-m1. The tuned build starts at [PR #186](https://github.com/paperniuk/splash/pull/186) with the M1 Ultra changes in commit `f2f945ed`. Each trial used **131,072 uncached input tokens and 128 greedy output tokens**. The 524,288-token limit was the server capacity.
 
 | Run order | Package | Prefill tokens/s | Generated tokens/s | First token | Total | Accepted / proposed | Cycles |
 |---|---|---:|---:|---:|---:|---:|---:|
