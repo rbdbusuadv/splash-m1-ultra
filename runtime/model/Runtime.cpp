@@ -649,6 +649,7 @@ struct Runtime::Impl {
   // tables an earlier start measured (StepCosts::kStale), and whether this
   // start measured a table, whose set replaces the kept one.
   bool warmedUp = false, measuredSteps = false;
+  bool preparedVision = false;
   // The fewest rows of each class of a decode step's kernels, up to the most
   // rows a step runs in one pass (ops::ExecutionPlans::decodeRowClasses),
   // each lane count's, stepClasses[lanes - 1].
@@ -4981,6 +4982,16 @@ std::string Runtime::activationsDescription(uint32_t contextTokens) const {
 WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
   if (!rows || rows > kPrefillRows)
     throw std::invalid_argument("invalid prefill warmup row count");
+  // No warmup encodes an image, as a prompt with one does: a model's first
+  // image created its tower's pipelines while serving. So the first prefill
+  // warmup of a model with vision also creates, encoding none, those an
+  // image of any size encodes with (ops::ImageEncoder::preparePipelines):
+  // once for the runtime, and before the warmup's lane allocates its state,
+  // by when the encoder and the buffers the preparation makes are freed.
+  if (!impl_->preparedVision && impl_->model.descriptor.hasVision()) {
+    ops::ImageEncoder::preparePipelines(impl_->backend, impl_->model.vision.tensors);
+    impl_->preparedVision = true;
+  }
   constexpr uint64_t id = std::numeric_limits<uint64_t>::max() - 100;
   double wallSeconds = 0.0;
   std::vector<WarmupLaneResult> lanes;
@@ -5032,12 +5043,6 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
     // So each prefill warmup also creates the pipelines of its chunk after the
     // longest history.
     impl_->prepareLongestPrefill(impl_->request(id), rows);
-    // No warmup encodes an image, as a prompt with one does: a model's first
-    // image created its tower's pipelines while serving. So each prefill
-    // warmup of a model with vision also creates, encoding none, those an
-    // image of any size encodes with.
-    if (impl_->model.descriptor.hasVision())
-      ops::ImageEncoder::preparePipelines(impl_->backend, impl_->model.vision.tensors);
     end(id);
   } catch (...) {
     end(id);
