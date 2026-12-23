@@ -10,6 +10,7 @@
 #include "ops/AneFfn.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/Normalization.hpp"
+#include "ops/RowCopy.hpp"
 
 #include <cstring>
 #include <stdexcept>
@@ -362,7 +363,13 @@ private:
     const MuseGlimmerLayerWeights &layer = weights_.layers[index];
     const QwenTargetPrefillBuffers &b = step.buffers;
     const metal::MetalBuffer input = b.hidden[index & 1];
-    const metal::MetalBuffer output = b.hidden[(index & 1) ^ 1];
+    // All positions still write K/V. Only the final layer may compact
+    // the attention result and FFN, and only when the draft does not
+    // capture it. planOutputRows also leaves all decode rows intact.
+    if (operators_.calibration().simdgroupMma && operators_.calibration().cores == 48)
+      planOutputRows(step, index);
+    const uint32_t rows = step.outputRows();
+    const metal::MetalBuffer output = step.readRows.empty() ? b.hidden[(index & 1) ^ 1] : input;
     const auto &mixer = std::get<QwenAttentionWeights>(layer.mixer);
 
     // Pre-attention RMSNorm(eps=1e-5) -> gated SWA/NoPE attention -> o_proj (no residual).
@@ -371,19 +378,26 @@ private:
         linear(step).plan(mixer.inputProjection, step.rows).input());
     addPrefillMixer(step, mixer, normalized, {b.attentionOutput, {}});
 
-    // Post-attention sandwich norm(eps=1e-8) + residual add, in-place into b.attentionOutput.
-    ops::Normalization::addRmsResidualEps1e8(step.graph, b.attentionOutput, layer.postAttentionNorm, input,
-                                             b.attentionOutput, geometry_.hiddenSize, step.rows);
+    // The input projection has finished reading b.normalized. Gather
+    // the residual for each selected row here before reusing the buffer
+    // for the pre-FFN norm. Muse adds it after the attention norm.
+    const uint32_t width = geometry_.hiddenSize;
+    for (uint32_t row = 0; row < step.readRows.size(); ++row)
+      ops::RowCopy::add(step.graph, input, {step.readRows[row], width, 0}, b.normalized, {row, width, 0}, 1, width);
+    const metal::MetalBuffer residual = step.readRows.empty() ? input : b.normalized;
+    ops::Normalization::addRmsResidualEps1e8(step.graph, b.attentionOutput, layer.postAttentionNorm, residual,
+                                             b.attentionOutput, width, rows);
 
-    // Pre-FFN RMSNorm(eps=1e-5) -> dense SwiGLU -> post-FFN norm(eps=1e-8) + residual add.
+    // Keep the configuration of the full chunk for the selected rows.
     const ops::SwiGluProjections ffn{&layer.gateProjection, &layer.upProjection, &layer.downProjection};
     const ops::Linear &lin = linear(step);
     const ops::PreparedInput ffnNorm = ops::Normalization::addRms(
-        step.graph, b.attentionOutput, layer.preFfnNorm, b.normalized, geometry_.hiddenSize, step.rows,
-        b.linearScratch, lin.swiGluInput(ffn, step.rows, step.rows));
-    lin.addSwiGlu(step.graph, ffn, b.ffn(), {}, output, step.rows, step.rows, ffnNorm);
+        step.graph, b.attentionOutput, layer.preFfnNorm, b.normalized, width, rows,
+        b.linearScratch, lin.swiGluInput(ffn, rows, step.rows));
+    lin.addSwiGlu(step.graph, ffn, b.ffn(), {}, output, rows, step.rows, ffnNorm);
     ops::Normalization::addRmsResidualEps1e8(step.graph, output, layer.postFfnNorm, b.attentionOutput, output,
-                                             geometry_.hiddenSize, step.rows);
+                                             width, rows);
+    addReadRows(step, output, b.hidden[(index & 1) ^ 1]);
   }
 
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t) const { return nullptr; }
