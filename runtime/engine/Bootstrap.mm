@@ -235,11 +235,11 @@ std::string ServingRuntime::statusJson() {
     sample.kvSpill = StatusSample::KvSpill{.cache = std::move(*spill),
                                            .blockCache = resources_->kvBlockCacheStats(),
                                            .historyStream = resources_->kvHistoryStreamStats()};
-  return runtimeStatusJson({.plan = resources_->memoryPlan(),
-                            .cacheIdentity = resources_->cacheIdentity(),
-                            .warmup = report_.warmup,
-                            .memoryAudit = report_.memoryAudit},
-                           sample);
+  const StatusStart start{.plan = resources_->memoryPlan(),
+                          .cacheIdentity = resources_->cacheIdentity(),
+                          .warmup = report_.warmup,
+                          .memoryAudit = report_.memoryAudit};
+  return runtimeStatusJson(sample, &start);
 }
 
 void ServingRuntime::sampleThermalState() {
@@ -300,11 +300,13 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
   double mostRowsMilliseconds = 0.0;
   {
     const KvPool::RunwayHold runway(kvPool);
+    report.warmup.maximumPrefillRows =
+        std::min(modelRuntime.commandLimits().commandRows, model::ExecutionLimits::prefillTokenBudget);
     model::WarmupStepResult maximumPrefill =
         run(RuntimeBootstrapStage::MaximumPrefill, report.warmup.maximumPrefill,
             [&] {
               const double before = modelRuntime.telemetry().totalPrefillGpuSeconds;
-              model::WarmupStepResult result = modelRuntime.warmupPrefill(model::ExecutionLimits::prefillTokenBudget);
+              model::WarmupStepResult result = modelRuntime.warmupPrefill(report.warmup.maximumPrefillRows);
               mostRowsMilliseconds = 1000.0 * (modelRuntime.telemetry().totalPrefillGpuSeconds - before);
               return result;
             });

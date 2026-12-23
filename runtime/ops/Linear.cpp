@@ -366,10 +366,13 @@ LinearPlan Linear::plan(const Projection &p, uint32_t rows, LinearEpilogue epilo
   return sub(chunk, rows);
 }
 
-uint32_t museCpuColumns(uint32_t k, uint32_t n, uint32_t rows) {
-  if (rows != 2048) return 0;
+bool museAccelerateEnabled() noexcept {
   const char *flag = std::getenv("SPLASH_MUSE_ACCELERATE");
-  if (!flag || std::string_view(flag) != "1") return 0;
+  return flag && std::string_view(flag) == "1";
+}
+
+uint32_t museCpuColumns(uint32_t k, uint32_t n, uint32_t rows) {
+  if (rows != kMuseAccelerateRows || !museAccelerateEnabled()) return 0;
   if (k == 6656 && n == 19968) return 3072;
   if (k == 19968 && n == 6656) return 1280;
   if (k == 6656 && n == 8704) return 1280;

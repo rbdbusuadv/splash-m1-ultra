@@ -71,8 +71,8 @@ MemoryAuditResult audit(const EngineMemoryPlan &memoryPlan) {
 // unless one is given.
 std::string statusOf(const EngineMemoryPlan &memoryPlan, const StatusSample &sample, const WarmupReport &warmup = {},
                      const MemoryAuditResult &memoryAudit = {}, const engine::RuntimeCacheIdentity &identity = {}) {
-  return runtimeStatusJson(
-      {.plan = memoryPlan, .cacheIdentity = identity, .warmup = warmup, .memoryAudit = memoryAudit}, sample);
+  const StatusStart start{.plan = memoryPlan, .cacheIdentity = identity, .warmup = warmup, .memoryAudit = memoryAudit};
+  return runtimeStatusJson(sample, &start);
 }
 
 // What one status document is written from: what the start fixed, and a
@@ -205,6 +205,8 @@ StatusInputs representativeStatus() {
   warmup.prefillRowClasses = WarmupStepStatus::Complete;
   warmup.decodeBatches.fill(WarmupStepStatus::Complete);
   warmup.compositeStateRestore = WarmupStepStatus::Complete;
+  // This fixture reports a smaller warmup than the engine-wide maximum.
+  warmup.maximumPrefillRows = 2048;
   warmup.maximumPrefillDetail = "rows=2048";
 
   RuntimeMetricsSnapshot metrics;
@@ -625,6 +627,8 @@ void testWarmupStepsReportMeasurementTruth() {
   auto status = [&] {
     return statusOf(memoryPlan, {.memoryGovernor = governor}, warmup, audit(memoryPlan));
   };
+  const std::string defaultKey = "\"prefill_" + std::to_string(model::ExecutionLimits::prefillTokenBudget) + "\":true";
+  require(status().find(defaultKey) != std::string::npos, "default warmup did not report the full prefill budget");
   require(status().find("\"memory_limited_steps\":[]") != std::string::npos,
           "fully measured warmup listed a memory-limited step");
 

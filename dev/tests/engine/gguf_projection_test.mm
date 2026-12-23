@@ -50,6 +50,7 @@
 #include "metal/abi/HyperConnection.h"
 #include "model/SparseRowStore.hpp"
 #include "ops/Embedding.hpp"
+#include "ops/ResidentOps.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Linear.hpp"
@@ -2814,6 +2815,7 @@ void stagedGather(MetalBackend &backend) {
   };
   for (int fi = 0; fi < FMT_COUNT; ++fi)
     if (testedFormat(fi)) check(Fmt(fi), 512);
+  check(Q80, 3072); // Nano Unbound input table, including duplicate and boundary IDs.
   for (const Fmt f : {IQ4NL, Q80, BF16, F16}) {
     if (rowBytes(f, 160) != (f == IQ4NL ? 90u : f == Q80 ? 170u : 320u))
       fail(std::string(fmtName(f)) + " PLE rows have another width");
@@ -2822,6 +2824,37 @@ void stagedGather(MetalBackend &backend) {
   section("staged gather: " + formatCount() +
           " formats, and IQ4_NL, Q8_0, BF16 and F16 PLE rows of 160 values, byte-equal to the table's gather of "
           "the same rows");
+}
+
+// Span all 8,192 KV pages in reverse physical order. Exactly the last
+// 2,048 logical keys have positive scores, including index 262143.
+void nanoLongIndexer(MetalBackend &backend) {
+  constexpr uint32_t n = 262144, top = 2048, pages = n / 32, stride = n + 32;
+  const Guarded keys(backend, n * 128, 0), scales(backend, n, 127), page(backend, pages * 4, 0);
+  std::memset(keys.view.contents(), 0x38, top * 128); // FP8 E4M3 1.0
+  for (uint32_t i = 0; i < pages; ++i) static_cast<uint32_t *>(page.view.contents())[i] = pages - 1 - i;
+  for (const uint32_t rows : {1u, 64u}) {
+    const Guarded q(backend, rows * 4 * 128 * 2, 0), w(backend, rows * 8 * 4, 0),
+        scores(backend, uint64_t{rows} * stride * 4, 0), scratch(backend, 2120 * 4, 0),
+        found(backend, rows * top * 4, 0xff);
+    std::fill_n(static_cast<uint16_t *>(q.view.contents()), rows * 4 * 128, floatToBf16(1.0f));
+    std::fill_n(static_cast<float *>(w.view.contents()), rows * 8, 1.0f);
+    CommandGraph graph;
+    splash::ops::resident::addDsaIndexerChunk(
+        graph, q.view, keys.view, scales.view, w.view, scores.view, page.view, scratch.view, found.view,
+        NemoDsaIndexerParams{rows, n - rows, n, top, 4, 128, stride, 8, 1.0f});
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    auto *ids = static_cast<uint32_t *>(found.view.contents());
+    for (uint32_t r = 0; r < rows; ++r) {
+      auto *row = ids + r * top;
+      std::sort(row, row + top);
+      if (row[top - 1] > n - rows + r || std::adjacent_find(row, row + top) != row + top)
+        fail("Nano indexer selected a future key or duplicate");
+      if (r == rows - 1 && row[0] != n - top) fail("Nano indexer missed the last 2048 keys");
+    }
+    if (!scores.intact() || !scratch.intact() || !found.intact()) fail("Nano indexer overflow");
+  }
+  section("Nano 256K indexer: causal prefill and decode through the last page");
 }
 
 // Each buffer the token gathers reach, at its extent and one element short:
@@ -3043,6 +3076,7 @@ int main(int argc, char **argv) {
         for (const uint32_t K : {384u, 640u, 896u})
           decodeTile(backend, linear, LinearTile::GgufMatrix, false, K, groups128);
       }
+      if (wants("nano-index")) nanoLongIndexer(backend);
       if (wants("gather")) {
         tokenGather(backend);
         stagedGather(backend);

@@ -63,8 +63,9 @@ class ToolCallSyntax:
     # The tags a call opens and closes with.
     call_tag: str = TOOL_CALL_OPEN
     call_close: str = TOOL_CALL_CLOSE
-    # How its arguments are laid out: "tags" or "json".
+    # "object" writes just the argument object, without an envelope or closing tag.
     arguments: str = "tags"
+    name_close_id: int | None = None
     # A "json" call's object keys: its function's name's and its arguments'
     # (json_prefix); a "tags" call has none.
     json_name_key: str | None = None
@@ -74,8 +75,10 @@ class ToolCallSyntax:
         """A call's name ends at a tag after it (name_end). A "json" call
         names its function in a header before its object, which name_close
         ends, and states its object's keys; a "tags" call states none."""
-        if self.arguments not in ("tags", "json"):
-            raise ValueError(f"a call's arguments are tags or json: {self.arguments!r}")
+        if self.arguments not in ("tags", "json", "object"):
+            raise ValueError(
+                f"a call's arguments are tags, json or object: {self.arguments!r}"
+            )
         if not (self.name_close or self.key_open):
             raise ValueError("a call's name ends at a tag (name_close or key_open)")
         keys = (self.json_name_key, self.json_arguments_key)
@@ -84,7 +87,13 @@ class ToolCallSyntax:
                 "a json call's header ends at name_close, and the call states "
                 "its object's keys (json_name_key, json_arguments_key)"
             )
-        if self.arguments == "tags" and any(key is not None for key in keys):
+        if self.arguments == "object" and (
+            not self.name_close or self.name_close_id is None or self.call_close
+        ):
+            raise ValueError(
+                "a bare argument object follows a name and closes its own call"
+            )
+        if self.arguments != "json" and any(key is not None for key in keys):
             raise ValueError("a tags call has no object keys")
 
     @property
@@ -223,12 +232,13 @@ class ChatFormat:
     # (Flint's). Whether the effort turns the reasoning on and off is
     # prompt_switches_reasoning.
     reasoning_switch: bool
-    # Whether a call's opening also ends the reasoning where a call may
-    # follow. A Qwen model may call a tool in the think block its generation
-    # prompt opened, without closing it; a model that opens its reasoning
-    # itself closes it before it calls one, so there a call's opening is
-    # reasoning, as Flint's own parser reads it.
-    calls_end_reasoning: bool
+    # Whether the model may open a call in its reasoning, without closing it,
+    # where a call may follow: the call interrupts the reasoning, which goes
+    # on after it up to the close (output.StreamingToolCallProjector). A Qwen
+    # model may call a tool in the think block its generation prompt opened; a
+    # model that opens its reasoning itself closes it before it calls one, so
+    # there a call's opening is reasoning, as Flint's own parser reads it.
+    calls_in_reasoning: bool
     # Whether the model opens its own message: its template appends no
     # generation prompt, and a prompt ends with the last message's close.
     opens_own_message: bool = False
@@ -335,7 +345,7 @@ QWEN = ChatFormat(
     call_open_id=248058,
     call_syntax=QWEN_XML,
     reasoning_switch=True,
-    calls_end_reasoning=True,
+    calls_in_reasoning=True,
     message_boundary="<|im_end|>",
     # Qwen3.x's templates render a tool result in a user turn, Qwen4's in a
     # turn of its own.
@@ -353,7 +363,7 @@ FLINT = ChatFormat(
     call_open_id=150010,
     call_syntax=GLM_ARGS,
     reasoning_switch=False,
-    calls_end_reasoning=False,
+    calls_in_reasoning=False,
     message_boundary="<|assistant|>",
     turn_openings=("<|user|>", "<|assistant|>", "<|observation|>"),
     image_pad=None,
@@ -385,7 +395,7 @@ INKLING2 = ChatFormat(
     call_open_id=200001,
     call_syntax=INKLING2_JSON,
     reasoning_switch=True,
-    calls_end_reasoning=False,
+    calls_in_reasoning=False,
     opens_own_message=True,
     visible_tags=(
         "<|message_model|>",
@@ -432,9 +442,37 @@ MUSE_GLIMMER = ChatFormat(
     call_open_id=200023,
     call_syntax=MUSE_GLIMMER_ATEM,
     reasoning_switch=True,
-    calls_end_reasoning=False,
+    calls_in_reasoning=False,
     visible_tags=("<|start|>", "<|message|>", "<|eom|>"),
     message_boundary="<|eot|>",
     turn_openings=("<|start|>user", "<|start|>assistant", "<|start|>tool"),
     image_pad="<|patch|>",
+)
+
+TEKKEN = ChatFormat(
+    stop_tokens=("</s>",),
+    think_open="[THINK]",
+    think_close="[/THINK]",
+    think_end_id=35,
+    think_start_ids=(),
+    call_open_id=9,
+    call_syntax=ToolCallSyntax(
+        name_open="",
+        name_close="[ARGS]",
+        name_close_id=32,
+        key_open="",
+        key_close="",
+        value_open="",
+        value_close="",
+        arguments_close="",
+        tags_are_tokens=True,
+        arguments="object",
+        call_tag="[TOOL_CALLS]",
+        call_close="",
+    ),
+    reasoning_switch=True,
+    calls_in_reasoning=False,
+    message_boundary="[/INST]",
+    turn_openings=("[INST]",),
+    image_pad="[IMG]",
 )

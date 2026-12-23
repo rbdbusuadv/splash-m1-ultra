@@ -1400,18 +1400,20 @@ void testATurnDoesNotWaitForAPartialGroup() {
 // Keep the shared weight reads where both prompts finish or a capture
 // boundary leaves the leader short of its first token anyway.
 void testFinishingPeersAndACutStillShareAGroup() {
-  for (auto [first, second] : {std::pair{24u, 7000u}, std::pair{kChunk, kChunk + 1}}) {
-    Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
+  // Keep enough room for one full chunk followed by a lane crossing a chunk boundary.
+  constexpr uint32_t group = 4 * kChunk, longTail = group - 1192;
+  for (auto [first, second] : {std::pair{24u, longTail}, std::pair{kChunk, kChunk + 1}}) {
+    Sim sim(test::kM6FlashNextQ2, limits(group, 48));
     sim.lane(1, 0, first);
     sim.lane(2, 0, second);
     require(sim.plan().items == std::vector<BatchItem>{{1, first, 0}, {2, second, 0}},
             "two finishing prompts did not share their weight reads");
   }
-  Sim cut(test::kM6FlashNextQ2, limits(8192, 48));
+  Sim cut(test::kM6FlashNextQ2, limits(group, 48));
   cut.lane(1, 0, 1024);
-  cut.lane(2, 0, 8192 + 7000);
+  cut.lane(2, 0, group + longTail);
   cut.shapes.push_back({.requestId = 1, .rowCap = 512});
-  require(cut.plan().items == std::vector<BatchItem>{{1, 512, 0}, {2, 7000, 0}},
+  require(cut.plan().items == std::vector<BatchItem>{{1, 512, 0}, {2, longTail, 0}},
           "a leader cut before its prompt's end held back a joiner");
 }
 
@@ -1587,10 +1589,10 @@ void testALongPromptStartsOnlyToLead() {
           "a prompt the next command ends did not start beside its leader");
 }
 
-// A start restoring its prefix from the SSD cache runs in no command before
-// its read lands, and holds back only a prompt that it would then lead: beside
-// 3000 rows to go, a prompt of 3100, left 1052 by its first command, starts;
-// one of 5200, left 3152, stays queued.
+// A start restoring its prefix waits for the SSD read. With 3000 rows
+// left after the restore, it can lead a prompt that will have 3152 rows
+// left after its first command. A prompt that would have 1052 rows left
+// can start while the SSD read is in flight.
 void testARestoringStartHoldsBackWhatItWouldLead() {
   // Whether a cold prompt of `prompt` rows starts beside a start of
   // `priority` restoring to `cached` with `restoring` rows to go.
@@ -1604,10 +1606,10 @@ void testARestoringStartHoldsBackWhatItWouldLead() {
   };
   for (const auto &[restoring, prompt, priority, expected] :
        {std::tuple{640u, 1500u, RequestPriority::Normal, true},
-        {3000u, 3100u, RequestPriority::Normal, true},
-        {3000u, 5200u, RequestPriority::Normal, false},
+        {3000u, kChunk + 1052, RequestPriority::Normal, true},
+        {3000u, kChunk + 3152, RequestPriority::Normal, false},
         {162u, 226u, RequestPriority::Foreground, true},
-        {162u, 3100u, RequestPriority::Foreground, false}}) {
+        {162u, kChunk + 1052, RequestPriority::Foreground, false}}) {
     DenseSim sim;
     require(starts(sim, 64, restoring, prompt, priority) == expected,
             "a prompt of " + std::to_string(prompt) + " rows " + (expected ? "did not start" : "started") +
@@ -1649,7 +1651,7 @@ void testAgingBoundsALongLaneUnderArrivals() {
 }
 
 // A prompt waiting for a lane is overtaken as a lane is: after K commands
-// that end later arrivals' short prompts, a few hundred rows each, the 30K
+// that end later arrivals' short prompts, a few hundred rows each, the long
 // prompt, whose rows past its whole chunks do not fit beside them, is overdue
 // and starts, ahead of the next short arrival, and leads the next command;
 // served, it counts again, and the short arrival leads. K is a full batch's
@@ -1658,7 +1660,8 @@ void testAWaitingPromptIsOverdueAfterKOvertakes() {
   for (const uint32_t lanes : {2U, model::ExecutionLimits::defaultLanes, model::ExecutionLimits::maximumBatchWidth}) {
     const uint32_t overtakes = lanes - 1;
     DenseSim sim(0.0, lanes);
-    sim.scheduler.submit(request(1, 14 * kChunk + 1900));
+    // The final partial chunk leaves only 148 rows for a 300-row arrival.
+    sim.scheduler.submit(request(1, 15 * kChunk - 148));
     const std::array waiting{PrefillAdmission{1, 0}};
     for (uint64_t id = 10; id < 10 + overtakes; ++id) {
       sim.lane(id, 0, 300);
@@ -1686,12 +1689,13 @@ void testAWaitingPromptIsOverdueAfterKOvertakes() {
 // end.
 void testEqualPromptsFinishInArrivalOrder() {
   DenseSim sim;
+  constexpr uint32_t prompt = 2 * kChunk + 904;
   for (uint64_t id = 1; id <= 3; ++id)
-    sim.lane(id, 0, 5000);
+    sim.lane(id, 0, prompt);
   for (uint32_t command = 0; command < 3; ++command) {
     const BatchPlan plan = sim.plan();
     require(plan.items[0].requestId == 1 &&
-                plan.items[0].tokenCount == std::min(kChunk, 5000 - command * kChunk),
+                plan.items[0].tokenCount == std::min(kChunk, prompt - command * kChunk),
             "equal prompts were not served oldest first");
     sim.run(plan);
   }
@@ -1734,11 +1738,13 @@ void testHigherTierCommandsDoNotAgeALowerTier() {
 void testASameTierArrivalLeavesTheRowsACommandStarted() {
   for (const double elapsed : {1000.0, 3000.0}) {
     {
-      Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
-      sim.lane(1, 0, 9500);
+      // Five chunks balance into two commands of three and two chunks.
+      constexpr uint32_t group = 4 * kChunk;
+      Sim sim(test::kM6FlashNextQ2, limits(group, 48));
+      sim.lane(1, 0, group + 1308);
       const BatchPlan command = sim.plan();
-      require(command.width() == 1 && command.items[0].tokenCount == 6144 && command.passes > 2,
-              "the long prompt did not lead a command of 6144 rows in passes");
+      require(command.width() == 1 && command.items[0].tokenCount == 3 * kChunk && command.passes > 2,
+              "the long prompt did not lead a three-chunk command in passes");
       double ran = sim.run(command);
       while (sim.passes && ran < elapsed)
         ran += sim.run(sim.passes->plan);
@@ -1982,7 +1988,7 @@ void testAlignedPrefillLeavesItsTail() {
   };
   for (const auto [prompt, alignment, leastRows, rows] :
        {Case{288, 128, 1, 256}, Case{272, 128, 1, 256}, Case{300, 128, 1, 300}, Case{200, 128, 1, 192},
-        Case{288, 0, 1, 288}, Case{288, 128, 280, 288}, Case{2048 + 300, 128, 1, kChunk},
+        Case{288, 0, 1, 288}, Case{288, 128, 280, 288}, Case{kChunk + 300, 128, 1, kChunk},
         Case{40, 128, 1, 32}, Case{48, 128, 1, 32}, Case{49, 128, 1, 49}, Case{32, 128, 1, 32},
         Case{70, 128, 1, 64}, Case{88, 128, 1, 64}, Case{89, 128, 1, 89}, Case{136, 128, 1, 128},
         Case{150, 128, 304, 128}, Case{40, 0, 1, 40}, Case{70, 0, 1, 70}, Case{328, 128, 304, 328}}) {
@@ -2005,7 +2011,7 @@ void testTheContendedFloorIsConfigured() {
     uint32_t floor, leastRows, rows;
   };
   for (const auto [floor, leastRows, rows] :
-       {Case{0, 1, 512}, Case{256, 1, 256}, Case{64, 1, 64}, Case{256, 384, 384}}) {
+       {Case{0, 1, 512}, Case{256, 1, 256}, Case{64, 1, 64}, Case{256, 384, 384}, Case{kChunk, 1, kChunk}}) {
     model::CommandLimits commandLimits = limits();
     commandLimits.minimumUnitRows = leastRows;
     Sim sim(test::kDense27B, {.limits = commandLimits, .contendedFloorRows = floor});
@@ -2020,7 +2026,7 @@ void testTheContendedFloorIsConfigured() {
   require(defaultContendedFloorRows(7) == 256 && defaultContendedFloorRows(8) == 256 &&
               defaultContendedFloorRows(9) == 512 && defaultContendedFloorRows(10) == 512,
           "the contended floor's family defaults moved");
-  for (const uint32_t rows : {32U, 96U, 4096U})
+  for (const uint32_t rows : {32U, 96U, 2 * kChunk})
     rejects([&] { Sim(test::kDense27B, {.limits = limits(), .contendedFloorRows = rows}); },
             "the contended prefill floor must be a power of two", "an invalid contended floor was accepted");
   rejects([&] { Sim(test::kDense27B, {.limits = limits(), .isolatedBoundMilliseconds = 0.0}); },

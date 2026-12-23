@@ -27,6 +27,29 @@ UNUSABLE = {
         "--state-format",
         "--strict-thinking",
     },
+    "NemoChonk-Nano-95B-A7B": {
+        "--max-concurrent-requests",
+        "--max-cache-disk",
+        "--expert-memory",
+        "--kv-format",
+        "--activations",
+        "--verify-rows",
+        "--chat-template-file",
+        "--persistent-cache",
+        "--cache-dir",
+        "--max-cache-disk-writes",
+        "--cache-history-spacing",
+        "--sparse-kv-memory",
+        "--state-format",
+        "--cached-states",
+        "--recalibrate-ane",
+        "--weights",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--loop-adapter",
+        "--language-only",
+        "--max-image-pixels",
+    },
     "Qwen3.8-27B": {
         "--expert-memory",
         "--ple-memory",
@@ -107,6 +130,7 @@ UNUSABLE = {
 # Qwen4-35B-A3B's native window is the runtime's KV ceiling, without YaRN.
 CONTEXT = {
     "Muse-Glimmer-1.5-30B": (1048576, 1048576),
+    "NemoChonk-Nano-95B-A7B": (1048576, 1048576),
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
@@ -149,13 +173,14 @@ class OptionReportTests(unittest.TestCase):
             },
         )
         # Each family's default --activations, which the app's menu names.
-        bf16_families = {"Inkling-2-Mini", "Qwen4-35B-A3B", "Muse-Glimmer-1.5-30B"}
+        bf16_families = {"NemoChonk-Nano-95B-A7B", "Inkling-2-Mini", "Qwen4-35B-A3B", "Muse-Glimmer-1.5-30B"}
         self.assertEqual(
             {name: family["activations"] for name, family in report.items()},
             {name: "bf16" if name in bf16_families else "auto" for name in UNUSABLE},
         )
         # The --kv-format choices the app offers for each family.
         special_formats = {
+            "NemoChonk-Nano-95B-A7B": ["bf16"],
             "Qwen4-35B-A3B": ["int8", "bf16", "nvfp4"],
             "Muse-Glimmer-1.5-30B": ["int8", "bf16", "fp8-full"],
         }

@@ -46,6 +46,7 @@ from server.chat_format import (
     INKLING2_JSON,
     QWEN,
     QWEN_XML,
+    TEKKEN,
     ToolCallSyntax,
 )
 from server.chat_templates import (
@@ -845,8 +846,8 @@ class FlintTokenizerContractTests(unittest.TestCase):
             ),
         )
         self.assertEqual((FLINT.call_open_id, FLINT.call_syntax), (150010, GLM_ARGS))
-        self.assertFalse(FLINT.calls_end_reasoning)
-        self.assertTrue(QWEN.calls_end_reasoning)
+        self.assertFalse(FLINT.calls_in_reasoning)
+        self.assertTrue(QWEN.calls_in_reasoning)
 
 
 class FlintPromptTests(unittest.TestCase):
@@ -2297,14 +2298,17 @@ class ServedFamilyTests(unittest.TestCase):
     def main(self, family):
         runtime = mock.Mock()
         runtime.capabilities = fixtures.engine_ready(131072)
-        tokenizer = object()
+        # The resident family uses its native tokenizer as the chat template.
+        # Both paths have a synthetic model directory in this startup test.
+        tokenizer = mock.Mock(spec_set=["describe", "select"])
         with (
             mock.patch.object(api, "parse_args", return_value=fixtures.main_args()),
             fixtures.unprepared_hold(family),
             mock.patch.object(api, "load_thinking_key", return_value=None),
             mock.patch.object(
                 transformers.AutoTokenizer, "from_pretrained", return_value=tokenizer
-            ),
+            ) as auto,
+            mock.patch("server.tekken.Tekken", return_value=tokenizer) as tekken,
             mock.patch.object(api, "validate_tokenizer") as validate,
             mock.patch.object(api, "check_capabilities") as check,
             mock.patch.object(api, "thinking_end_tokens", return_value=None),
@@ -2327,6 +2331,8 @@ class ServedFamilyTests(unittest.TestCase):
                 pass
         return SimpleNamespace(
             tokenizer=tokenizer,
+            auto=auto,
+            tekken=tekken,
             validate=validate,
             check=check,
             factory_type=factory_type,
@@ -2339,6 +2345,22 @@ class ServedFamilyTests(unittest.TestCase):
         for family in families.FAMILIES:
             with self.subTest(family=family.name):
                 started = self.main(family.name)
+                if family.chat_format == TEKKEN:
+                    started.tekken.assert_called_once_with(
+                        Path("model/tokenizer/tekken.json")
+                    )
+                    started.auto.assert_not_called()
+                    self.assertIs(
+                        started.app_type.call_args.kwargs["chat_templates"],
+                        started.tokenizer,
+                    )
+                else:
+                    started.auto.assert_called_once_with(
+                        Path("model/tokenizer"),
+                        local_files_only=True,
+                        trust_remote_code=False,
+                    )
+                    started.tekken.assert_not_called()
                 started.validate.assert_called_once_with(
                     started.tokenizer, family.chat_format
                 )

@@ -480,6 +480,8 @@ struct Int8PathsTaken final {
 // compute.
 // Optional CPU share of Glimmer FFN and query projections. Measured in
 // columns so that both sides retain the complete dot product.
+inline constexpr uint32_t kMuseAccelerateRows = 2048;
+[[nodiscard]] bool museAccelerateEnabled() noexcept;
 [[nodiscard]] uint32_t museCpuColumns(uint32_t k, uint32_t n, uint32_t rows);
 
 class Linear final {

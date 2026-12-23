@@ -74,7 +74,7 @@ ops::AttentionWorkspace attentionWorkspace(const RuntimeGeometry &geometry, cons
 
 TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
   const QwenTargetGeometry &target = geometry.target;
-  TargetRows shape{.rows = kPrefillRows,
+  TargetRows shape{.rows = geometry.prefillRows(),
                    .chunks = geometry.prefillChunks,
                    .chunkRows = geometry.prefillChunkRows,
                    .lanes = geometry.target.lanes,
@@ -173,7 +173,7 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
 
 std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometry &geometry,
                                                             const ops::ExecutionPlans &operators) {
-  std::array<uint64_t, prefillTensorCount> result = prefillTensorBytes(geometry, operators, kPrefillRows);
+  std::array<uint64_t, prefillTensorCount> result = prefillTensorBytes(geometry, operators, geometry.prefillRows());
   // A prefill group's tensors hold every chunk's rows, each chunk's aligned,
   // and its chain's scratch cell.
   if (geometry.prefillChunks > 1) {

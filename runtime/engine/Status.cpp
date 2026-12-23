@@ -451,15 +451,15 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
   });
 }
 
-void writeKv(json::Writer &w, const CacheSnapshot &resources, const kv::Layout &layout) {
+void writeKv(json::Writer &w, const CacheSnapshot &resources, const kv::Layout *layout) {
   const KvPoolSnapshot &pool = resources.pool;
   w.object([&] {
-    w.field("format", kv::formatName(layout.format));
-    if (layout.mixed())
+    w.field("format", layout ? kv::formatName(layout->format) : "fp8_e4m3");
+    if (layout && layout->mixed())
       w.field("full_attention_format", "e4m3fn")
-          .field("window_format", kv::formatName(layout.forAttention(true).format))
-          .field("full_attention_layers", layout.pageSlots())
-          .field("window_layers", layout.attentionLayers - layout.pageSlots());
+          .field("window_format", kv::formatName(layout->forAttention(true).format))
+          .field("full_attention_layers", layout->pageSlots())
+          .field("window_layers", layout->attentionLayers - layout->pageSlots());
     w.field("block_tokens", kv::kPageTokens)
         .field("pages_allocated", pool.pagesAllocated)
         .field("pages_active", pool.pagesActive)
@@ -761,7 +761,7 @@ void writeMetrics(json::Writer &w, const RuntimeMetricsSnapshot &metrics, const 
 // Each warmup step, whether it ran, and the steps memory kept from running.
 void writeWarmup(json::Writer &w, const WarmupReport &warmup, uint32_t lanes) {
   std::vector<std::pair<std::string, WarmupStepStatus>> steps{
-      {"prefill_" + std::to_string(model::ExecutionLimits::prefillTokenBudget), warmup.maximumPrefill},
+      {"prefill_" + std::to_string(warmup.maximumPrefillRows), warmup.maximumPrefill},
       {"prefill_row_classes", warmup.prefillRowClasses}};
   for (uint32_t width = 1; width <= lanes; ++width)
     steps.emplace_back("decode_b" + std::to_string(width), warmup.decodeBatches[width - 1]);
@@ -780,8 +780,9 @@ void writeWarmup(json::Writer &w, const WarmupReport &warmup, uint32_t lanes) {
 
 } // namespace
 
-std::string runtimeStatusJson(const StatusStart &start, const StatusSample &sample) {
-  const EngineMemoryPlan &plan = start.plan;
+std::string runtimeStatusJson(const StatusSample &sample, const StatusStart *start) {
+  const auto *plan = start ? &start->plan.breakdown() : nullptr;
+  const uint32_t width = plan ? plan->maximumBatchWidth : 1;
   const EngineSnapshot &core = sample.engine;
   const metal::MetalMemoryStats &metalMemory = sample.metalMemory;
   const MemoryGovernorSnapshot &memoryGovernor = sample.memoryGovernor;
@@ -798,7 +799,7 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
   // serving but never stops it, so it is reported and readiness ignores it.
   const bool hostSafe = memoryGovernor.pressure != MemoryPressure::Critical;
   const bool ready = sample.metalHealthy && hostSafe &&
-                     currentBytes <= plan.breakdown().hardBudgetBytes;
+                     currentBytes <= (plan ? plan->hardBudgetBytes : memoryGovernor.limitBytes);
 
   json::Writer w;
   w.object([&] {
@@ -829,25 +830,25 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     w.object("gpu_share", [&] {
       w.field("percent", core.gpuSharePercent).field("paused_ms", core.pausedMilliseconds);
     });
-    w.key("identity");
-    writeIdentity(w, start.cacheIdentity);
-    w.key("memory_plan");
-    writeJson(w, plan);
+    if (start) {
+      writeIdentity(w.key("identity"), start->cacheIdentity);
+      writeJson(w.key("memory_plan"), start->plan);
+    }
     w.object("memory_actual", [&] {
       w.field("allocated_bytes", metalMemory.allocatedBytes)
           .field("current_bytes", currentBytes)
           .field("peak_bytes", peakBytes);
     });
     writeMemoryGovernor(w.key("memory_governor"), memoryGovernor);
-    writeJson(w.key("memory_audit"), start.memoryAudit);
+    if (start) writeJson(w.key("memory_audit"), start->memoryAudit);
     writeWeights(w.key("weights"), sample.weights);
     writeStreamedTable(w.key("streamed_table"), sample.streamedTable);
     writeStreamedExperts(w.key("streamed_experts"), sample.streamedExperts);
-    if (sample.kvSpill) {
-      writeKvSpill(w.key("kv_spill"), *sample.kvSpill, plan.breakdown().kvIndexPageBytes, core, resourceWait);
+    if (plan && sample.kvSpill) {
+      writeKvSpill(w.key("kv_spill"), *sample.kvSpill, plan->kvIndexPageBytes, core, resourceWait);
     }
     writeAneFfn(w.key("ane_ffn"), sample.aneFfn, executorTelemetry.aneFfnReruns);
-    writeKv(w.key("kv"), core.resources, start.cacheIdentity.kvLayout);
+    writeKv(w.key("kv"), core.resources, start ? &start->cacheIdentity.kvLayout : nullptr);
     writeState(w.key("state"), core.resources, executorTelemetry);
     writeDisk(w.key("disk"), core, sample);
     writeCache(w.key("cache"), core);
@@ -885,7 +886,7 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .field("rows_bytes", executorTelemetry.imageRowsBytes);
     });
     w.key("scheduler");
-    writeScheduler(w, core, plan.breakdown().maximumBatchWidth);
+    writeScheduler(w, core, width);
     w.key("active_requests");
     writeActiveRequests(w, core, sample.kvSpill.has_value());
     w.object("requests", [&] {
@@ -897,8 +898,7 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     });
     w.key("metrics");
     writeMetrics(w, sample.metrics, core);
-    w.key("warmup");
-    writeWarmup(w, start.warmup, plan.breakdown().maximumBatchWidth);
+    if (start) writeWarmup(w.key("warmup"), start->warmup, width);
     w.object("metal", [&] {
       w.field("healthy", sample.metalHealthy)
           .field("failure_reason", sample.metalFailureReason)

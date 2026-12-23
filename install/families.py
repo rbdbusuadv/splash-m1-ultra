@@ -26,7 +26,7 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, ChatFormat
+from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, TEKKEN, ChatFormat
 from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
@@ -120,8 +120,9 @@ class ModelFamily:
     name: str
     # The repository of the DFlash2 draft released for the family, as its
     # release publishes it (config.json and draft weights). Installations
-    # follow its default branch as they follow the target's.
-    draft_repo: str
+    # follow its default branch as they follow the target's. None for a
+    # resident target that runs without an external draft.
+    draft_repo: str | None
     # How the family's model reasons and calls tools, and the tokens it
     # shares with the engine (server/chat_format.py).
     chat_format: ChatFormat
@@ -213,6 +214,13 @@ FAMILIES = (
         MUSE_GLIMMER_SAMPLING,
         vision=False,
     ),
+    ModelFamily(
+        "NemoChonk-Nano-95B-A7B",
+        None,
+        TEKKEN,
+        SamplingDefaults(temperature=0.0, top_p=1.0, top_k=0),
+        vision=False,
+    ),
 )
 
 
@@ -258,8 +266,11 @@ def option_report(engine_facts):
             "thinking_budget": family.chat_format.prompt_switches_reasoning
             or bool(family.chat_format.think_start_ids),
         }
+        unusable = {flag for flag, fact in needs.items() if not facts[fact]}
+        if family.chat_format == TEKKEN:
+            unusable.update(serve_options.RESIDENT_OPTIONS)
         report[family.name] = {
-            "unusable": [flag for flag, fact in needs.items() if not facts[fact]],
+            "unusable": sorted(unusable),
             "former_drafts": list(family.former_drafts),
             "context_tokens": engine["context_tokens"],
             "max_context_tokens": engine["max_context_tokens"],

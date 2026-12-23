@@ -914,6 +914,8 @@ struct Runtime::Impl {
         geometry.layout);
     prefillClasses = operators.prefillRowClasses(moe, relativeAttention, geometry.target.kvLayout,
                                                  geometry.target.hyperConnected());
+    if (geometry.prefillRows() < kPrefillRows)
+      std::erase_if(prefillClasses, [&](uint32_t rows) { return rows >= geometry.prefillRows(); });
     if (value.verifyRows == VerifyRows::Auto) {
       verifyBudget.emplace();
       if (model.expertStore()) {
@@ -4978,7 +4980,7 @@ std::string Runtime::activationsDescription(uint32_t contextTokens) const {
 }
 
 WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
-  if (!rows || rows > kPrefillRows)
+  if (!rows || rows > impl_->geometry.prefillRows())
     throw std::invalid_argument("invalid prefill warmup row count");
   constexpr uint64_t id = std::numeric_limits<uint64_t>::max() - 100;
   double wallSeconds = 0.0;

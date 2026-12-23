@@ -1124,6 +1124,35 @@ void checkPipelineOrder() {
   check(events.empty(), "no chunk, no command");
 }
 
+// Unbound Nano's residual mixers have three BF16 values per row. Check
+// both their exact values and the zero padding after an odd final value.
+void checkBfloatMixer(MetalBackend &backend, const std::filesystem::path &directory) {
+  const auto path = directory / "mixer-source";
+  const std::array<uint16_t, 9> bits{0x3f80, 0, 0xbf80, 0x4000, 0, 0xc000, 0x3f00, 0, 0xbf00};
+  const std::array<float, 10> expected{1, 0, -1, 2, 0, -2, .5f, 0, -.5f, 0};
+  std::vector<uint8_t> input(kSourceOffset + sizeof(bits), 0);
+  std::memcpy(input.data() + kSourceOffset, bits.data(), sizeof(bits));
+  splash::test::writeFile(path, input);
+  model::WeightSource source(path);
+  source.setDataOffset(kSourceOffset);
+  model::gguf::Image plan;
+  plan.bytes = model::kWeightFileAlignment;
+  plan.copies.push_back({0, {"mixer", model::ggml::kBF16, 0, 3, 6, {}, &source},
+                         model::gguf::Conversion::WidenToFloat32});
+  auto image = backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "mixer");
+  std::memset(image.contents(), 0xff, plan.bytes);
+  model::writeGgufImage(backend, image, plan);
+  check(!std::memcmp(image.contents(), expected.data(), sizeof(expected)), "odd BF16 mixer widens exactly");
+  plan.copies.front().source.rowBytes = 5;
+  bool rejected = false;
+  try {
+    model::writeGgufImage(backend, image, plan);
+  } catch (const std::exception &e) {
+    rejected = std::string(e.what()).find("invalid prepared weight copy") != std::string::npos;
+  }
+  check(rejected, "a partial BF16 element is rejected");
+}
+
 // A source that ends inside an image's second chunk fails its load while the
 // first chunk's command may still be in flight: the load fails naming the
 // truncation, keeps no image, and gives back the image's memory and both
@@ -2684,6 +2713,7 @@ int main(int argc, char **argv) {
     checkMxfp8Blocks();
     // First of the GPU's, so that the peak allocation it checks against is its own.
     checkExecutor(backend, directory.path());
+    guarded("an odd-width BF16 mixer", [&] { checkBfloatMixer(backend, directory.path()); });
     guarded("a load that fails mid-image", [&] { checkFailedLoad(backend, directory.path()); });
     guarded("preparation of the dense target", [&] { checkDense(backend, directory.path(), hashes); });
     guarded("preparation of the MoE target", [&] { checkMoe(backend, directory.path(), hashes); });

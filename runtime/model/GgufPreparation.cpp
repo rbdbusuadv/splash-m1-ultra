@@ -1102,17 +1102,21 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
   if (destination.size() != plan.bytes) throw GgufError("GGUF image size differs from its plan");
   std::vector<std::pair<uint64_t, uint64_t>> extents;
   for (const gguf::Fill &fill : plan.fills) extents.emplace_back(fill.offset, fill.bytes.size());
-  // Copies the CPU converts read whole 4-byte values; the GPU decodes the
+  // Copies the CPU converts read whole source values; the GPU decodes the
   // others from their rows as stored. Only a transposed copy reads a column
   // window of its rows.
   std::vector<const gguf::Copy *> decoded;
   uint64_t staging = 0, ids = 0;
   for (const gguf::Copy &copy : plan.copies) {
     const bool decodes = copy.conversion == gguf::Conversion::DequantizeToFloat32;
+    // BF16 mixers can have three elements (six bytes) per row. Widening
+    // reads individual 16-bit elements, including the last odd element.
+    const bool widen16 = copy.conversion == gguf::Conversion::WidenToFloat32 &&
+                         (copy.source.type == ggml::kBF16 || copy.source.type == ggml::kF16);
     if (!copy.source.rows || !copy.source.rowBytes || !validWindow(copy.source) ||
         (copy.source.windows != 1 && copy.conversion != gguf::Conversion::TransposeToFloat32) ||
-        (copy.conversion != gguf::Conversion::None && !decodes && copy.source.rowBytes % 4))
-      throw GgufError("invalid prepared weight copy");
+        (copy.conversion != gguf::Conversion::None && !decodes && copy.source.rowBytes % (widen16 ? 2 : 4)))
+      throw GgufError("invalid prepared weight copy: " + copy.source.name);
     extents.emplace_back(copy.destination, copyBytes(copy));
     if (!decodes) continue;
     decoded.push_back(&copy);

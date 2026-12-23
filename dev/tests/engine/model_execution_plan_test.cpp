@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <initializer_list>
 #include <iostream>
 #include <span>
@@ -813,6 +814,42 @@ void checkQwen4UltraArenas() {
           "Qwen4-35B-A3B Apple7 arena sizes changed");
 }
 
+void checkUnifiedPrefill() {
+  const auto muse = loadedModel<model::MuseGlimmerWeights>();
+  const auto qwen = loadedModel<model::Qwen4ExpWeights>(model::kQwen4_35BLayout, test::qwen4_35bDraft());
+  const auto geometry = [](const auto &model, uint32_t lanes, kv::Format format = kv::Format::BFloat16) {
+    return model::RuntimeGeometry::from(model, format, ops::GdnStateFormat::Float32,
+                                        model::StreamedParts::loaded(model), lanes);
+  };
+  const char *name = "SPLASH_MUSE_ACCELERATE";
+  const char *previous = std::getenv(name);
+  const bool wasSet = previous != nullptr;
+  const std::string saved = wasSet ? previous : "";
+  unsetenv(name);
+  const auto plain = geometry(muse, 1);
+  setenv(name, "1", 1);
+  const auto accelerated = geometry(muse, 1);
+  require(model::commandLimits(plain, 0).commandRows == model::kPrefillRows &&
+              model::commandLimits(geometry(muse, 2), 0).commandRows == model::kPrefillRows &&
+              model::commandLimits(geometry(muse, 1, kv::Format::Fp8Full), 0).commandRows == model::kPrefillRows &&
+              model::commandLimits(geometry(qwen, 1), 0).commandRows == model::kPrefillRows,
+          "the Muse command size leaked into another configuration");
+  require(model::commandLimits(accelerated, 0).commandRows == 2048 &&
+              accelerated.prefillRows() == 2048 && model::ExecutionLimits::draftContextTokens <= 2048 &&
+              ops::museCpuColumns(6656, 19968, accelerated.prefillRows()) == 3072,
+          "Muse's command, Accelerate and draft window disagree");
+  DeviceCapabilities device;
+  device.appleGpuFamily = 7;
+  device.gpuCoreCount = 48;
+  device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
+  const ops::ExecutionPlans plans(device, ops::Int8Activations::Off);
+  require(model::prefillTargetRows(accelerated, plans).rows == 2048 &&
+              model::plannedPrefillBytes(accelerated, plans) <= model::plannedPrefillBytes(plain, plans),
+          "the Muse prefill arena did not follow the selected command size");
+  if (wasSet) setenv(name, saved.c_str(), 1);
+  else unsetenv(name);
+}
+
 void checkInklingMixScratch() {
   const model::Inkling2LoopLayout layout;
   model::RuntimeGeometry geometry;
@@ -1306,6 +1343,7 @@ void checkPrefillAttentionHistory() {
 
 int main() {
   try {
+    checkUnifiedPrefill();
     checkPrefillAttentionHistory();
     checkUnsizedProjection();
     checkCaptureLayers();

@@ -68,6 +68,11 @@ struct RuntimeGeometry final {
   // tensors hold prefillChunks * prefillChunkRows rows, the first chunk's view
   // all of them, so that a dense target's command of one step takes them all.
   uint32_t prefillChunks = 1, prefillChunkRows = kPrefillRows;
+  // A streamed group reuses one chunk's scratch. A dense step can use
+  // both halves together. Single-lane Muse can select a smaller command.
+  [[nodiscard]] uint32_t prefillRows() const noexcept {
+    return std::min(kPrefillRows, prefillChunks * prefillChunkRows);
+  }
   // Whether the target's experts stream from the SSD.
   bool streamedExperts = false;
   // The bytes in a streamed table's row, zero where no table streams.
@@ -138,6 +143,11 @@ struct RuntimeGeometry final {
     if (parts.experts) result.target.moeInt8Experts = false;
     if (parts.experts || parts.kv) {
       result.prefillChunks = kPrefillGroupChunks;
+    } else if (lanes == 1 && kvFormat == kv::Format::BFloat16 &&
+               std::holds_alternative<MuseGlimmerLayout>(descriptor.target) && ops::museAccelerateEnabled()) {
+      // Muse has no ANE split. Its CPU projections and small BF16 attention
+      // kernels share a 2048-row shape, independent of Qwen's chunk size.
+      result.prefillChunkRows = ops::kMuseAccelerateRows;
     } else if (result.target.ffnKind != QwenFfnKind::SparseMoe) {
       result.prefillChunks = 2;
       result.prefillChunkRows = kPrefillRows / 2;
@@ -193,7 +203,8 @@ struct RuntimeGeometry final {
           .lanes = geometry.target.lanes,
           .indexPageLanes = geometry.spilledKv ? 1u : 0u,
           .streamsWeights = geometry.streamedExperts,
-          .attentionPairs = denseAttentionPairs(geometry.target.nativeContextTokens - kPrefillRows, kPrefillRows)};
+          .attentionPairs = denseAttentionPairs(geometry.target.nativeContextTokens - geometry.prefillRows(),
+                                                geometry.prefillRows())};
 }
 
 // The attention layers of `target` before its layer `layer`.

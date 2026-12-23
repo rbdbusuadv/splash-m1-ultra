@@ -575,9 +575,10 @@ struct BackendAsyncState {
     // wait on it: a command's buffers may be let go under the gate, and
     // letting one go waits on the heartbeat's queue.
     bool tracksSubmission = false;
-    std::atomic<bool> submissionActive{false};
+    enum class Submission : uint8_t { Idle, Busy, Renew };
+    std::atomic<Submission> submission{Submission::Idle};
     // When the last tracked command completed, in AwakeClock nanoseconds,
-    // stored before submissionActive clears: the heartbeat's quiet period
+    // stored before the submission goes idle: the heartbeat's quiet period
     // counts from it (Residency::kQuiet).
     std::atomic<AwakeClock::rep> lastCompletion{0};
     // The tails being committed or not yet ended (CommandTail), under the
@@ -595,11 +596,11 @@ struct BackendAsyncState {
         tailsInFlight.fetch_sub(1, std::memory_order_release);
     }
 
-    // Clears submissionActive and stamps the completion, under gateMutex.
+    // Marks the submission idle and stamps the completion, under gateMutex.
     void endTrackedSubmission() noexcept {
-        if (!tracksSubmission || !submissionActive.load(std::memory_order_relaxed)) return;
+        if (!tracksSubmission || submission.load(std::memory_order_relaxed) == Submission::Idle) return;
         lastCompletion.store(AwakeClock::now().time_since_epoch().count(), std::memory_order_relaxed);
-        submissionActive.store(false, std::memory_order_release);
+        submission.store(Submission::Idle, std::memory_order_release);
     }
     size_t activeDispatchCount = 0;
     // Last observed host progress, under gateMutex. A final buffer still
@@ -637,7 +638,7 @@ struct BackendAsyncState {
         healthy.store(false, std::memory_order_release);
     }
 
-    uint64_t beginSubmission() {
+    uint64_t beginSubmission(bool renewResidency = false) {
         ensureHealthy();
         std::lock_guard lock(gateMutex);
         if (stopping)
@@ -647,7 +648,8 @@ struct BackendAsyncState {
                 "Metal backend already has an in-flight command");
         }
         activeSequence = ++nextSequence;
-        if (tracksSubmission) submissionActive.store(true, std::memory_order_release);
+        if (tracksSubmission)
+            submission.store(renewResidency ? Submission::Renew : Submission::Busy, std::memory_order_release);
         // The runner may take a step up before commitSubmission.
         lastPickup = lastReturn = 0;
         return activeSequence;
@@ -1525,7 +1527,7 @@ struct MetalBackend::Impl {
             any = true;
         }
         if (!any) return std::nullopt;
-        return Command{command.dispatches, events};
+        return Command{command.dispatches, events, command.renewResidency};
     }
 
     // BackendInstrumentation::captureCommands: whether submitted commands are
@@ -1580,7 +1582,7 @@ struct MetalBackend::Impl {
         events.assign(command.events.begin(), command.events.end());
         insertSnapshot(events, std::move(step));
         snapshotPipeline.clear();
-        return Command{command.dispatches, events};
+        return Command{command.dispatches, events, command.renewResidency};
     }
 #endif
     __strong id<MTLDevice> device = nil;
@@ -2218,7 +2220,7 @@ struct MetalBackend::Impl {
                          CommandCompletion completion,
                          const std::function<Command()> &rest = {},
                          const std::function<Command()> &tailPart = {},
-                         bool continuesTail = false) {
+                         bool continuesTail = false, bool renewResidency = false) {
         // A command that does not continue the tail in flight waits for it
         // first; one that does takes its buffer (CommandTail) once its
         // submission began, so that a command refused before then leaves the
@@ -2241,7 +2243,7 @@ struct MetalBackend::Impl {
         ticketState->backend = asyncState;
         ticketState->completion = std::move(completion);
         ticketState->retainedAllocations = std::move(retained);
-        ticketState->sequence = asyncState->beginSubmission();
+        ticketState->sequence = asyncState->beginSubmission(renewResidency);
         if (continuesTail) continued = std::move(tail);
 
         auto failEncoding = [](std::string message) { throw MetalBackendError(std::move(message)); };
@@ -2866,8 +2868,10 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
             busy = [state = impl_->asyncState, accounting = impl_->accounting, workingSetBytes] {
                 // In flight first: a command seen done has its completion stored.
                 Residency::Busy now;
-                now.inFlight = state->submissionActive.load(std::memory_order_acquire) ||
-                               state->tailsInFlight.load(std::memory_order_acquire) > 0;
+                const auto submission = state->submission.load(std::memory_order_acquire);
+                const bool tailBusy = state->tailsInFlight.load(std::memory_order_acquire) > 0;
+                now.inFlight = submission != BackendAsyncState::Submission::Idle || tailBusy;
+                now.renew = submission == BackendAsyncState::Submission::Renew && !tailBusy;
                 now.completed = AwakeClock::time_point(
                     AwakeClock::duration(state->lastCompletion.load(std::memory_order_relaxed)));
                 // Cached atomics only: reading device.currentAllocatedSize can
@@ -3141,8 +3145,8 @@ CommandTicket MetalBackend::submitCommandAsync(const Command &command,
 #endif
     Impl::PreparedCommand prepared = impl_->prepare(command.dispatches, command.events);
     return impl_->commit(prepared.dispatches, prepared.tables, command.events,
-                         std::move(prepared.retainedAllocations),
-                         std::move(completion));
+                         std::move(prepared.retainedAllocations), std::move(completion), {}, {}, false,
+                         command.renewResidency);
 }
 
 CommandTicket MetalBackend::submitCommandPartsAsync(const Command &first, const std::function<Command()> &rest,
@@ -3166,7 +3170,7 @@ CommandTicket MetalBackend::submitCommandPartsAsync(const Command &first, const 
 #endif
     Impl::PreparedCommand prepared = impl_->prepare(first.dispatches);
     return impl_->commit(prepared.dispatches, prepared.tables, {}, std::move(prepared.retainedAllocations),
-                         std::move(completion), rest, tail, continuesTail);
+                         std::move(completion), rest, tail, continuesTail, first.renewResidency);
 }
 
 uint64_t MetalBackend::tailFollows() const noexcept { return impl_->tail ? impl_->tail->after : 0; }

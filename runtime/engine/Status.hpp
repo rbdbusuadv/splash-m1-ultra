@@ -32,12 +32,12 @@ struct WarmupReport {
   std::array<WarmupStepStatus, model::ExecutionLimits::maximumBatchWidth>
       decodeBatches{};
   WarmupStepStatus compositeStateRestore = WarmupStepStatus::Pending;
-  // Exact executor-selected kernel geometry for the fixed 2048-row path.
+  // Actual largest warmup of this engine, bounded by its command limit.
+  uint32_t maximumPrefillRows = model::ExecutionLimits::prefillTokenBudget;
   std::string maximumPrefillDetail;
 };
 
-// What the start fixed, which every status document reports: held by
-// reference, so a StatusStart lives no longer than the values it names.
+// Targets with a resource plan also report its start-time measurements.
 struct StatusStart final {
   const EngineMemoryPlan &plan;
   const RuntimeCacheIdentity &cacheIdentity;
@@ -80,6 +80,6 @@ struct StatusSample final {
 };
 
 // Single source for /status and native protocol status events.
-[[nodiscard]] std::string runtimeStatusJson(const StatusStart &start, const StatusSample &sample);
+[[nodiscard]] std::string runtimeStatusJson(const StatusSample &sample, const StatusStart *start = nullptr);
 
 } // namespace splash::engine

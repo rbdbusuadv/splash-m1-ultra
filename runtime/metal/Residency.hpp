@@ -65,6 +65,7 @@ struct ResidencyBusy final {
   uint64_t allocatedBytes = 0;
   uint64_t workingSetBytes = 0;
   bool memoryPressure = false;
+  bool renew = false;
 };
 
 // Whether an Apple7/8 residency heartbeat rests instead of calling
@@ -212,18 +213,18 @@ private:
       return lastUse_;
     }();
     const Busy busy = busy_ ? busy_() : Busy{};
-    bool lapsed, rest;
+    bool lapsed, rest, usedSince;
     {
       std::lock_guard lock(mutex_);
       const AwakeClock::time_point now = AwakeClock::now();
-      const bool usedSince = lastUse_ != useBefore;
+      usedSince = lastUse_ != useBefore;
       if (busy.inFlight) lastUse_ = now;
       lapsed = now - lastUse_ >= keepAlive_;
       held_ = !lapsed;
       rest = busy_ && shouldRestResidencyHeartbeat(busy, now, usedSince);
     }
     if (!lapsed) {
-      if (!rest) [set_ requestResidency];
+      if (!rest || (busy.renew && !busy.memoryPressure && !usedSince)) [set_ requestResidency];
       return;
     }
     dispatch_source_set_timer(heartbeat_, DISPATCH_TIME_FOREVER, 0, 0);
