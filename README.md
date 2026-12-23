@@ -1,8 +1,10 @@
-# Muse Glimmer 1.5 benchmark source
+# Muse Glimmer 1.5 at 128K
 
-This branch preserves the Muse Glimmer 1.5 30B INT4 Q4_K experiments on the 48-core Apple M1 Ultra. Its tip contains the v6 engine used at 16K and 128K. The seven tuning commits reconstruct the measured sources from [Paperniuk PR #186](https://github.com/paperniuk/splash/pull/186). Each reconstructed build identity matches the corresponding recorded source identity.
+This branch preserves the Splash v6 source used for the Muse Glimmer 1.5 30B Q4_K benchmark on the 48-core Apple M1 Ultra. Commit `b05cae84` reproduces the recorded engine source identity on top of [Paperniuk PR #186](https://github.com/paperniuk/splash/pull/186).
 
-The default `m1-ultra` branch provides the results, input generator and benchmark client in `docs/muse-1.5.md` and `dev/benchmarks/muse_station.py`. Use that client with the historical engine revision you want to measure. Building from this branch requires the upstream development toolchain. The upstream downloads described below are separate builds.
+One uncached request with 131,072 input tokens and 128 greedy output tokens measured **217.56 prefill tokens/s**, **55.86 generated tokens/s** and **604.79 seconds** of wall time.
+
+Use `docs/muse-1.5.md` and `dev/benchmarks/muse_station.py` from the default `m1-ultra` branch with this engine. The upstream downloads below are separate builds.
 
 ---
 
@@ -15,10 +17,7 @@ The default `m1-ultra` branch provides the results, input generator and benchmar
 > - **M1/M2:** this branch ports [Splash 1.8.1](docs/release-notes/1.8.1.md) to Apple7/8 GPUs.
 >   Packaged builds are listed on [the fork’s releases page](https://github.com/paperniuk/splash/releases).
 >   Models you already downloaded run from their folder with `--model-dir`.
-> - **Neural Engine prefill** runs on M1/M2 too: the 27B processes long prompts about 1.5x faster
->   on an M1 Max. `--disable-ane` keeps everything on the GPU.
-> - **Decode on an M1 Max** (27B MLX 4-bit): about 61 tok/s on a code prompt, 46-60 across code
->   and prose prompts; chat prose is slower than code because fewer draft tokens hit.
+> - Neural Engine prefill is available on M1 and M2. Use `--disable-ane` to disable it.
 > - **Contributors:** [@ghisguth](https://github.com/ghisguth) tested the port on
 >   an M2 Max and contributed GGUF and MLX decode speedups; [@sady4850](https://github.com/sady4850)
 >   contributed the faster long-context attention and Neural Engine prefill from 128 rows; [@abssoul](https://github.com/abssoul),
@@ -167,48 +166,7 @@ access, authentication, browser apps on other origins, and other options, see
 
 ## Performance
 
-Selected SPEED-Bench coding prompts over HTTP on M5 Pro:
-
-- **Splash 1.0** measured the 35B and 27B on a 16-core GPU with 48 GB. Ratios are against the next-fastest engine in the launch benchmark.
-- **Splash 1.4.0** measured Flash-Next Q2_0 on a 20-core GPU with 64 GB. Ratios are against Strata serving the same GGUF.
-
-| Metric | Qwen3.6-35B-A3B | Qwen3.8-27B | Qwen3.8-Flash-Next |
-| --- | ---: | ---: | ---: |
-| Decode · short prompt | 210 tok/s (1.7×) | 74 tok/s (2.0×) | 95 tok/s (1.3×) |
-| Prefill · 32K prompt | 2,011 tok/s (1.3×) | 363 tok/s (1.2×) | 1,312 tok/s (1.3×) |
-| Cached time to first token · 32K replay | 123 ms (6.6×) | 282 ms (7.3×) | 171 ms (212×) |
-| Aggregate decode · 4 concurrent short prompts | 357 tok/s (2.0×) | 170 tok/s (3.9×) | 171 tok/s (2.4×) |
-
-[Launch benchmarks](https://inco.ai/blog/splash/) ·
-[Flash-Next benchmark](https://github.com/incoai/splash/releases/tag/1.4.0) ·
-[Run benchmarks locally](docs/validate.md#local-benchmarks) ·
-[Compare engines on your Mac](docs/validate.md#speed-against-other-engines)
-
-### GGUF against llama.cpp
-
-Same Unsloth UD-Q4_K_M weights on Metal. Decode speed in tok/s:
-
-| Model | Engine | M5 Pro, 20-core GPU | M3 Max, 40-core GPU |
-| --- | --- | ---: | ---: |
-| 27B | llama.cpp | 16 | 17 |
-| | llama.cpp with MTP | 27 | 20 |
-| | **Splash** | **74** | **92** |
-| 35B-A3B | llama.cpp | 69 | 66 |
-| | **Splash** | **175** | **209** |
-
-That is **2.5–3.2×** as fast on the 35B and **4.5–5.3×** on the 27B
-(**2.7–4.6×** against MTP).
-
-**Closely matches llama.cpp's predictions.**
-
-| Next-token agreement ↑ | 27B | 35B-A3B |
-| --- | ---: | ---: |
-| llama.cpp: CPU vs. GPU | 97.8% | 96.5–96.9% |
-| llama.cpp: single-token vs. batched | 99.65–99.75% | 97.95% |
-| **Splash vs. llama.cpp** | **99.30–99.45%** | **97.83–98.14%** |
-
-The next-token comparison used BF16 KV and `--disable-ane`.
-[Benchmark details](docs/performance.md#gguf-against-llamacpp)
+See the [128K Muse result](#muse-glimmer-15-at-128k) and the [upstream performance documentation](docs/performance.md).
 
 ## Design
 
