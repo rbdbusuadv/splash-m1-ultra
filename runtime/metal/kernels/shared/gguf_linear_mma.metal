@@ -189,6 +189,67 @@ kernel void gguf_prefill_mma_q4k_full_g(GGUF_PREFILL_MMA_BUFFERS(bfloat), device
   q4k_full_tile<EpUpWithGate>(input, w0, w1, meta, output, aux, p, group, simd_lane, simd_group, stage, tl);
 }
 
+// Expand one 64-column tile of a 32-input Q4_K group. All row tiles
+// of the projection consume these values before the workspace is reused.
+// A uint4 stores the same four half2 pairs a lane consumed from the
+// threadgroup stage, in the same accumulation order.
+kernel void gguf_q4k_prepare(device uchar *weights [[buffer(0)]], device uchar *meta [[buffer(1)]],
+                             device uint4 *tiles [[buffer(2)]], constant GgufPrefillParams &p [[buffer(3)]],
+                             uint2 group [[threadgroup_position_in_grid]],
+                             uint column [[thread_index_in_threadgroup]]) {
+  using F = FmtQ4K;
+  threadgroup half2 tl[1];
+  const uint steps = p.input_size / kStep;
+  const uint block = group.y * steps + group.x;
+  const auto raw = F::load(weights + (block * GGUF_TILE_COLUMNS + column) * F::P0, nullptr);
+  const auto hdr = F::loadMeta(meta + (block / F::MetaGroups * GGUF_TILE_COLUMNS + column) * F::MetaBytes);
+  dequant32_chunks<F>(raw, hdr, ushort(group.x % F::MetaGroups), tl, [&](ushort c, half4 lo, half4 hi) {
+    const half4 a(lo.x, hi.x, lo.y, hi.y), b(lo.z, hi.z, lo.w, hi.w);
+    const uint address = block * 256 + (column / 8) * 32 + c * 8 + column % 8;
+    tiles[address] = uint4(as_type<uint2>(a), as_type<uint2>(b));
+  });
+}
+
+template <GgufEpilogue Ep>
+inline void q4k_prepared_tile(device bfloat *input, device const uint4 *weights, device bfloat *output,
+                              device bfloat *aux, constant GgufPrefillParams &p, uint2 group, uint lane, uint sg) {
+  constexpr uint FM = kPrefillSimdgroupRows / 8;
+  const uint steps = p.input_size / kStep;
+  // The grid visits four adjacent column tiles per row tile.
+  group = uint2(group.x / 4, group.y * 4 + (group.x & 3));
+  const uint row = group.x * kPrefillRows + (sg >> 1) * kPrefillSimdgroupRows;
+  const uint col = p.out_offset + group.y * GGUF_TILE_COLUMNS + (sg & 1) * kColumns;
+  const auto l = sgmatrix::lane_map(lane);
+  input += ulong(row) * p.input_size;
+  weights += group.y * steps * 256 + (sg & 1) * 128 + (l.fn / 2) * 8 + l.fm;
+  float2 acc[FN][FM];
+  zero(acc);
+  for (uint step = 0; step < steps; ++step) {
+    uint2 v[FM][2];
+    load_inputs<FM>(input, p.input_size, step * kStep, l, v);
+    uint4 a[FN];
+#pragma unroll
+    for (uint i = 0; i < FN; ++i) a[i] = weights[step * 256 + 32 * i];
+    mma_group<FM>(v, [&](uint i, uint j) { return as_type<half2>(a[i][j]); }, acc);
+  }
+  elements(acc, l, [&](uint r, uint c, float value) {
+    const ulong index = ulong(row + r) * p.out_stride + col + c;
+    output[index] = gguf_epilogue<Ep>(value, aux, index);
+  });
+}
+
+kernel void gguf_q4k_prepared_a(device bfloat *input [[buffer(0)]], device const uint4 *weights [[buffer(1)]],
+                                device bfloat *output [[buffer(2)]], constant GgufPrefillParams &p [[buffer(3)]],
+                                GGUF_PREFILL_MMA_THREAD) {
+  q4k_prepared_tile<EpNone>(input, weights, output, nullptr, p, group, simd_lane, simd_group);
+}
+
+kernel void gguf_q4k_prepared_g(device bfloat *input [[buffer(0)]], device const uint4 *weights [[buffer(1)]],
+                                device bfloat *output [[buffer(2)]], device bfloat *aux [[buffer(3)]],
+                                constant GgufPrefillParams &p [[buffer(4)]], GGUF_PREFILL_MMA_THREAD) {
+  q4k_prepared_tile<EpUpWithGate>(input, weights, output, aux, p, group, simd_lane, simd_group);
+}
+
 #define GGUF_PREFILL_MMA(F, f, suffix, Out)                                                                        \
   kernel void gguf_prefill_mma_##f##_##suffix(GGUF_PREFILL_MMA_BUFFERS(Out),                                       \
                                               constant GgufPrefillParams &p [[buffer(5)]],                         \

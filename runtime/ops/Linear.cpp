@@ -419,6 +419,15 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
                                                     selectedWorkload(most, shape.planOutputs), unitFormats(shape)))
                       .scratchSize());
   }
+  // On the 48-core Apple7 path, the same transient buffer can hold a single
+  // expanded Glimmer projection instead of split-K partials. Each projection
+  // consumes it before the next one overwrites it. Only size the arena for
+  // the two large FFN shapes, never the vocabulary head.
+  if (mma() && calibration_.cores == 48 && step_ == StepKind::Prefill && rows >= 1024 &&
+      !shape.float32Output && !shape.rotated && shape.weightBits16 == 72 &&
+      ((shape.inputSize == 6656 && shape.outputSize == 19968) ||
+       (shape.inputSize == 19968 && shape.outputSize == 6656)))
+    bound.partials = std::max(bound.partials, uint64_t{shape.inputSize} * shape.outputSize * sizeof(uint16_t));
   bound.include(prefillSplitScratchSize(shape, rows));
   return bound;
 }

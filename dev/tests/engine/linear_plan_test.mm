@@ -2297,23 +2297,40 @@ void apple7DecodePasses() {
 void ultraQ4KPrefillDispatch(metal::MetalBackend &backend) {
   constexpr uint32_t n = 512, k = 6656;
   const Projection weights(n, k, BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, n, k)}});
-  const auto check = [&](Linear linear, uint32_t rows, LinearEpilogue ep, std::string_view name) {
+  const auto check = [&](Linear linear, uint32_t rows, LinearEpilogue ep, std::string_view name,
+                         uint64_t scratch = 0, bool packed = false) {
     const LinearPlan plan = Linear::plan({{n, k}, rows, ep}, {.tile = LinearTile::GgufPrefill, .mmaPrefill = true},
                                          FloatOutput::BFloat16);
     const uint64_t storage = plan.storageRows();
     const LinearBuffers buffers{.input = allocate(backend, storage * k * 2),
                                 .output = allocate(backend, storage * n * 2),
-                                .gateScratch = allocate(backend, plan.gateScratchBytes())};
+                                .gateScratch = allocate(backend, plan.gateScratchBytes()),
+                                .scratch = {.partials = allocate(backend, scratch)}};
     metal::CommandGraph graph;
     (void)linear.add(graph, buffers, weights, plan);
-    require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == name,
+    const auto &ops = graph.dispatches();
+    require(ops.size() == (packed ? 2u : 1u) && ops.back().pipelineName == name,
             "M1 Ultra Q4_K prefill tile dispatch");
+    if (packed)
+      require(ops[0].pipelineName == "gguf_q4k_prepare" && ops[0].threadgroups.x == k / 32 &&
+                  ops[0].threadgroups.y == n / 64 && ops[1].threadgroups.x == rows / 16 &&
+                  ops[1].threadgroups.y == n / 256,
+              "M1 Ultra Q4_K prepare and multiply grids");
   };
-  check(gpu(7, 48), 2048, LinearEpilogue::None, "gguf_prefill_mma_q4k_full_a");
-  check(gpu(7, 48), 512, LinearEpilogue::UpWithGate, "gguf_prefill_mma_q4k_full_g");
-  check(gpu(7, 48), 513, LinearEpilogue::None, "gguf_prefill_mma_q4k_a");
-  check(gpu(7, 32), 2048, LinearEpilogue::None, "gguf_prefill_mma_q4k_a");
-  check(gpu(7, 48, StepKind::Decode), 512, LinearEpilogue::None, "gguf_prefill_mma_q4k_a");
+  constexpr uint64_t bytes = uint64_t{k} * n * 2;
+  const Linear ultra = gpu(7, 48);
+  auto ffn = weights.shape();
+  ffn.outputSize = 19968;
+  require(ultra.scratchSize(ffn, 2048).partials >= uint64_t{k} * 19968 * 2,
+          "M1 Ultra FFN workspace must hold one expanded projection");
+  check(ultra, 2048, LinearEpilogue::None, "gguf_q4k_prepared_a", bytes, true);
+  check(ultra, 1024, LinearEpilogue::UpWithGate, "gguf_q4k_prepared_g", bytes, true);
+  check(ultra, 2048, LinearEpilogue::None, "gguf_prefill_mma_q4k_full_a");
+  check(ultra, 2048, LinearEpilogue::None, "gguf_prefill_mma_q4k_full_a", bytes - 16);
+  check(ultra, 512, LinearEpilogue::UpWithGate, "gguf_prefill_mma_q4k_full_g", bytes);
+  check(ultra, 1025, LinearEpilogue::None, "gguf_prefill_mma_q4k_a", bytes);
+  check(gpu(7, 32), 2048, LinearEpilogue::None, "gguf_prefill_mma_q4k_a", bytes);
+  check(gpu(7, 48, StepKind::Decode), 1024, LinearEpilogue::None, "gguf_prefill_mma_q4k_a", bytes);
 }
 
 // Leading-input views and non-Apple7/8 devices refuse split GgufPrefill dispatches; Apple7/8 encodes

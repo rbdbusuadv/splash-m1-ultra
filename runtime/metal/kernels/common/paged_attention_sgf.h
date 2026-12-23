@@ -333,8 +333,14 @@ __attribute__((always_inline)) inline void tile(
     float2 weights[4];
 #pragma unroll
     for (uint s = 0; s < 4; ++s) {
-      weights[s] = float2(seen[s].x ? float(bfloat(probability[s].x * value_scale[s])) : 0.0f,
-                          seen[s].y ? float(bfloat(probability[s].y * value_scale[s])) : 0.0f);
+      if constexpr (is_same<CacheElement, bfloat>::value && KVHeads == 2 && G == 16 && D == 128) {
+        // Glimmer BF16 has no value scale. Masked probabilities are already
+        // exactly zero, so both components can round to bfloat together.
+        weights[s] = float2(bfloat2(probability[s]));
+      } else {
+        weights[s] = float2(seen[s].x ? float(bfloat(probability[s].x * value_scale[s])) : 0.0f,
+                            seen[s].y ? float(bfloat(probability[s].y * value_scale[s])) : 0.0f);
+      }
     }
 
     // O^T tile d += V^T (dimensions 8 d + fm, tokens) x P^T, each output tile
