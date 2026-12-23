@@ -645,7 +645,14 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     }
     if (w.epilogue != LinearEpilogue::None) bindings.push_back(epilogueInput(b, w.epilogue));
     const metal::DispatchSize groups{rowTiles, colTiles, 1};
-    const std::string kernel = kernelInstance(prefillKernel(s.name(), epilogue, useMma), plan.destination());
+    // Glimmer's full prefill tiles on the 48-core M1 Ultra. Keep the regular
+    // paths for partial tiles, K splits, leading views and draft verification.
+    const bool fullQ4K = useMma && calibration_.cores == 48 && step_ == StepKind::Prefill &&
+                         s.formatId == GGUF_FMT_Q4K && !p.planeInputs() && w.rows % kMmaPrefillRows == 0 &&
+                         w.rows >= 512 && (k == 6656 || k == 19968 || k == 4096) &&
+                         plan.destination() == FloatOutput::BFloat16 && (epilogue == 'a' || epilogue == 'g');
+    const std::string kernel = fullQ4K ? std::string("gguf_prefill_mma_q4k_full_") + epilogue
+                                      : kernelInstance(prefillKernel(s.name(), epilogue, useMma), plan.destination());
     const uint32_t threads = useMma ? kMmaPrefillThreads : GGUF_PREFILL_THREADS;
     if (p.planeInputs()) {
       graph.add(leadingInputsInstance(kernel), std::move(bindings),

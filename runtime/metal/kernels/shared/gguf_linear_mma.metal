@@ -121,6 +121,74 @@ inline void gguf_prefill_mma(device bfloat *input, device uchar *w0, device ucha
 #define GGUF_PREFILL_MMA_TABLES(F)                                                                                 \
   threadgroup half2 tl[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];                                     \
   threadgroup half stage[2 * kPrefillStage]
+// Full Q4_K prompt tiles on the 48-core M1 Ultra. Each lane stages the four
+// half2 pairs of a chunk together (8*c + 2*j). The consumer takes chunk
+// fn/2 and walks j, keeping the original MMA order and fp32 accumulation.
+// Issue activation reads before staging, and fetch a new 256-weight header
+// with its first payload instead of waiting for the next iteration.
+template <GgufEpilogue Ep>
+inline void q4k_full_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
+                          device bfloat *output, device bfloat *aux, constant GgufPrefillParams &p,
+                          uint2 group, uint lane, uint sg, threadgroup half *stage, threadgroup half2 *tl) {
+  using F = FmtQ4K;
+  static_assert(QUANT_TILE_ROWS == GGUF_TILE_COLUMNS);
+  constexpr uint FM = kPrefillSimdgroupRows / 8;
+  const uint steps = p.input_size / kStep;
+  const uint row = group.x * kPrefillRows + (sg >> 1) * kPrefillSimdgroupRows;
+  const uint col = p.out_offset + group.y * GGUF_TILE_COLUMNS + (sg & 1) * kColumns;
+  const uint column = (sg & 1) * kColumns + lane;
+  const auto l = sgmatrix::lane_map(lane);
+  const uint offset = (sg & 1) * kSimdgroupStage + l.fm * kStride + 4 * l.fn;
+  input += ulong(row) * p.input_size;
+  w0 += (ulong(group.y) * steps * QUANT_TILE_ROWS + column) * F::P0;
+  meta += (ulong(group.y) * (steps / F::MetaGroups) * QUANT_TILE_ROWS + column) * F::MetaBytes;
+  float2 acc[FN][FM];
+  zero(acc);
+  F::Payload packed;
+  F::Meta hdr;
+  if (sg < 2) {
+    packed = F::load(w0, w1);
+    hdr = F::loadMeta(meta);
+  }
+  for (uint step = 0; step < steps; ++step) {
+    uint2 v[FM][2];
+    load_inputs<FM>(input, p.input_size, step * kStep, l, v);
+    threadgroup half *buffer = stage + (step & 1) * kPrefillStage;
+    if (sg < 2) {
+      threadgroup half *dst = buffer + column * kStride;
+      dequant32_chunks<F>(packed, hdr, ushort(step % F::MetaGroups), tl, [&](ushort c, half4 lo, half4 hi) {
+#pragma unroll
+        for (ushort j = 0; j < 4; ++j)
+          *reinterpret_cast<threadgroup half2 *>(dst + 8 * c + 2 * j) = half2(lo[j], hi[j]);
+      });
+      if (step + 1 < steps) {
+        packed = F::load(plane_group(w0, step + 1, F::P0), w1);
+        if ((step + 1) % F::MetaGroups == 0)
+          hdr = F::loadMeta(plane_group(meta, (step + 1) / F::MetaGroups, F::MetaBytes));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mma_group<FM>(v, [&](uint i, uint j) {
+      return *reinterpret_cast<threadgroup const half2 *>(buffer + offset + 8 * i * kStride + 2 * j);
+    }, acc);
+  }
+  elements(acc, l, [&](uint r, uint c, float value) {
+    const ulong index = ulong(row + r) * p.out_stride + col + c;
+    output[index] = gguf_epilogue<Ep>(value, aux, index);
+  });
+}
+
+kernel void gguf_prefill_mma_q4k_full_a(GGUF_PREFILL_MMA_BUFFERS(bfloat),
+                                        constant GgufPrefillParams &p [[buffer(5)]], GGUF_PREFILL_MMA_THREAD) {
+  GGUF_PREFILL_MMA_TABLES(FmtQ4K);
+  q4k_full_tile<EpNone>(input, w0, w1, meta, output, nullptr, p, group, simd_lane, simd_group, stage, tl);
+}
+kernel void gguf_prefill_mma_q4k_full_g(GGUF_PREFILL_MMA_BUFFERS(bfloat), device bfloat *aux [[buffer(5)]],
+                                        constant GgufPrefillParams &p [[buffer(6)]], GGUF_PREFILL_MMA_THREAD) {
+  GGUF_PREFILL_MMA_TABLES(FmtQ4K);
+  q4k_full_tile<EpUpWithGate>(input, w0, w1, meta, output, aux, p, group, simd_lane, simd_group, stage, tl);
+}
+
 #define GGUF_PREFILL_MMA(F, f, suffix, Out)                                                                        \
   kernel void gguf_prefill_mma_##f##_##suffix(GGUF_PREFILL_MMA_BUFFERS(Out),                                       \
                                               constant GgufPrefillParams &p [[buffer(5)]],                         \

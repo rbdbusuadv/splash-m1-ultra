@@ -2292,6 +2292,30 @@ void apple7DecodePasses() {
     }
 }
 
+// The M1 Ultra's Q4_K entry points read full 64-row tiles. Partial
+// tiles, smaller GPUs and verify steps must retain their existing kernels.
+void ultraQ4KPrefillDispatch(metal::MetalBackend &backend) {
+  constexpr uint32_t n = 512, k = 6656;
+  const Projection weights(n, k, BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, n, k)}});
+  const auto check = [&](Linear linear, uint32_t rows, LinearEpilogue ep, std::string_view name) {
+    const LinearPlan plan = Linear::plan({{n, k}, rows, ep}, {.tile = LinearTile::GgufPrefill, .mmaPrefill = true},
+                                         FloatOutput::BFloat16);
+    const uint64_t storage = plan.storageRows();
+    const LinearBuffers buffers{.input = allocate(backend, storage * k * 2),
+                                .output = allocate(backend, storage * n * 2),
+                                .gateScratch = allocate(backend, plan.gateScratchBytes())};
+    metal::CommandGraph graph;
+    (void)linear.add(graph, buffers, weights, plan);
+    require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == name,
+            "M1 Ultra Q4_K prefill tile dispatch");
+  };
+  check(gpu(7, 48), 2048, LinearEpilogue::None, "gguf_prefill_mma_q4k_full_a");
+  check(gpu(7, 48), 512, LinearEpilogue::UpWithGate, "gguf_prefill_mma_q4k_full_g");
+  check(gpu(7, 48), 513, LinearEpilogue::None, "gguf_prefill_mma_q4k_a");
+  check(gpu(7, 32), 2048, LinearEpilogue::None, "gguf_prefill_mma_q4k_a");
+  check(gpu(7, 48, StepKind::Decode), 512, LinearEpilogue::None, "gguf_prefill_mma_q4k_a");
+}
+
 // Leading-input views and non-Apple7/8 devices refuse split GgufPrefill dispatches; Apple7/8 encodes
 // gguf_prefill_mma_split_* with its 3D grid.
 void apple7PrefillSplitDispatch(metal::MetalBackend &backend) {
@@ -2373,6 +2397,7 @@ int main(int argc, char **argv) {
     blockExtents(backend);
     leadingInputViews(backend);
     apple7PrefillSplitDispatch(backend);
+    ultraQ4KPrefillDispatch(backend);
     registerTileExtents(backend);
     registerSplitUnits(backend);
     std::cout << "Linear plans: PASS\n";
