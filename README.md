@@ -10,7 +10,19 @@ A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/spla
 
 Wall time includes the request and response, excluding model load and warm-up. Compare builds within each model. The tokenisers fit different amounts of source text into the same token budget.
 
-### Unified 128K build under review
+### Nano stability review at 128K
+
+**The revised FP8 build returned a byte-identical answer across two cold starts and two cached repeats.** That answer differs from both historical continuations. The prior unified build also repeated its own answer. These checks measure consistency on one prompt.
+
+| Nano Unbound | Cold runs | Prefill tokens/s | Generation tokens/s | Wall time | Peak memory |
+|---|---:|---:|---:|---:|---:|
+| Previous unified build, fresh control | 1 | 763.48 | 44.82 | 174.55 s | 50.47 GiB |
+| Review, FP8 default | 2 | 764.16 | 44.95 | 174.39 s | 50.41 GiB |
+| Review, BF16 experiment | 2 | 745.10 | 45.37 | 178.75 s | 51.65 GiB |
+
+FP8 cold speed was within 0.3% of the fresh control. **Identical FP8 repeats took 2.96 s** at the median, reusing 131,040 tokens. The previous build could not save the required replay state. BF16 took longer overall. Both modes kept the 262,144-token server capacity. See the [answer hashes, measurements, limitations and reproduction commands](docs/nano-stability.md).
+
+### Earlier unified 128K build at `c7b11372`
 
 **All three models ran on the same executable and two Metal libraries.** Qwen4 and Muse matched the archived output byte for byte. Percentages show the change from that model's historical Splash build.
 
@@ -22,7 +34,7 @@ Wall time includes the request and response, excluding model load and warm-up. C
 
 The original Qwen4 build also fell below its historical generation rate. In two fresh pairs, unified generation was 124.51 tokens/s against 124.62 on the original (-0.09%). Muse finished 6.10 seconds sooner in its single trial.
 
-**Nano needs investigation.** The fresh original Nano build reproduced the archive. Both unified runs agreed with each other and differed from the original. Each Nano trial recorded one failure to save replay state for a future turn. The cold responses were complete. Cached Nano follow-ups remain unverified.
+**Initial Nano finding.** The fresh original Nano build reproduced the archive. Both unified runs agreed with each other and differed from the original. Each Nano trial recorded one failure to save replay state for a future turn. The cold responses were complete. That build could not verify cached follow-ups. The [new review](docs/nano-stability.md) tests replay separately.
 
 The [full comparison, build hashes and reproduction steps](docs/unified-m1.md) include the remaining native and installer test failures. This branch is a review candidate.
 

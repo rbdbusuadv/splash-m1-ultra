@@ -1,5 +1,7 @@
 # One Splash M1 build for three models at 128K
 
+> Historical results for revision `c7b11372`. The [Nano stability follow-up](nano-stability.md) covers the changes since these measurements. Check out the historical revision to inspect the original kernel and reproduce the earlier diagnostics.
+
 **Review candidate.** On the 48-core M1 Ultra with 64 GiB of unified memory, one build completed all three workloads. Qwen4 and Muse matched their archived outputs byte for byte. **Both unified Nano runs produced the same answer, which differed from the archive and fresh control.** Keep the existing builds in service until the Nano difference is understood.
 
 | Model | Build | Runs | Prefill tokens/s | Generation tokens/s | First token | Wall time | Peak engine memory |
