@@ -14,6 +14,8 @@ Wall time includes the request and response, excluding model load and warm-up. C
 
 Run the [128K replay check](docs/replay-128k.md) alongside cold benchmarks. Each model must reproduce its cold completion byte for byte on four RAM hits. Qwen4 and Muse must also match after a verified SSD restore. Nano supports RAM replay only. Every hit must reuse 131,040 tokens and prefill the final 32.
 
+**[128K results with the Qwen4 patch](docs/replay-128k-results.md)** on the unified review build showed cold wall times within 0.4% of the previous unified benchmark. Qwen4 matched its cold answer on 10 of 10 replays and Nano on 4 of 4. Muse Glimmer 1.5 Q4_K matched on 0 of 5. The same discrepancy occurred on the unpatched build. All five Muse replays agreed with one another on both builds.
+
 ### Qwen4 cache consistency at 128K
 
 The [opt-in fix for issue #1](https://github.com/rbdbusuadv/splash-m1-ultra/issues/1) produced **one byte-identical answer across two cold runs and 20 replays** on the [unified build](https://github.com/rbdbusuadv/splash-m1-ultra/commit/96e9696812ba29c14cfdcbb58b9a0c16e1dbd636). Each hit reused 131,040 tokens and processed 32. Automatic verification produced three distinct answers in eight replays.
