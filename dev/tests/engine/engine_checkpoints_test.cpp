@@ -1602,6 +1602,59 @@ void testDefaultCheckpointRestoresLatestCommittedPrefix() {
           "branch completion did not keep its last checkpoint beside its replay state");
 }
 
+// The first greedy turn isolates the same suffix a replay will prefill.
+// Only the command that actually captures the prefix rebuilds its draft.
+void testAlignedReplayTail() {
+  enum class Case { Greedy, GenerationPrompt, Disabled, Sampled, Refused };
+  for (const auto which : {Case::Greedy, Case::GenerationPrompt, Case::Disabled, Case::Sampled, Case::Refused}) {
+    test::EngineHarness h({.engine = {.alignReplayTail = which != Case::Disabled},
+                           .shape = [](Executor &e) { e.maximumLanes = 1; }});
+    constexpr uint32_t tokens = 512;
+    const uint32_t tail = which == Case::GenerationPrompt ? 64 : 32;
+    const uint32_t boundary = tokens - tail;
+    const bool split = which != Case::Disabled && which != Case::Sampled;
+    if (which == Case::Refused)
+      h.model.denyReservationAt = boundary;
+    using Steps = std::vector<std::pair<uint32_t, bool>>;
+    Steps steps;
+    h.model.commandTimes = [&](const BatchPlan &plan, std::span<const ModelBatchItem> items) {
+      for (const auto &item : items) {
+        if (plan.kind == WorkKind::Prefill)
+          steps.emplace_back(item.tokenCount, item.rebuildDraftOnCommit);
+        else
+          require(!item.rebuildDraftOnCommit, "decode requested a prompt draft rebuild");
+      }
+      return test::CommandTimes{};
+    };
+    const auto run = [&](uint64_t id) {
+      auto turn = h.request(id, std::vector<uint32_t>(tokens, 7));
+      if (which == Case::GenerationPrompt)
+        turn.generationPromptTokens = 33;
+      if (which == Case::Sampled)
+        turn.sampling.temperature = 0.8F;
+      h.engine.submit(std::move(turn));
+      h.runUntilIdle();
+      require(h.events.completedCount == id, "prompt replay did not finish");
+    };
+    run(1);
+    const Steps expected = split ? Steps{{boundary, which != Case::Refused}, {tail, false}} : Steps{{tokens, false}};
+    require(steps == expected && h.engine.snapshot().captureCuts == 0,
+            "unexpected cold prefill split, draft rebuild or capture cut");
+    if (which == Case::Refused) {
+      require(capturedStates(h.model, 1).empty(), "a refused capture reached the model");
+      continue;
+    }
+    require(capturedStates(h.model, 1) ==
+                std::vector<std::pair<uint32_t, uint64_t>>{{boundary, split ? boundary : tokens}},
+            "prompt replay point was captured in the wrong command");
+    steps.clear();
+    run(2);
+    require(h.events.starts.back() == boundary && h.model.restored == boundary &&
+                h.model.prefillRows == tokens + tail && steps == Steps{{tail, false}},
+            "replay did not reuse the captured prefix and prefill just the tail");
+  }
+}
+
 // A checkpoint costs a cached state, its capture and its draft window, so
 // none is planned within one prefill chunk of where a request resumes or of
 // its replay boundary: not for a follow-up resuming at 2976 whose replay
@@ -1651,6 +1704,7 @@ void testCheckpointsSkipNearResumeAndReplayBoundaries() {
 
 std::span<const test::TestCase> checkpointsTests() {
   static constexpr test::TestCase kTests[] = {
+      {"testAlignedReplayTail", testAlignedReplayTail},
       {"testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix",
        testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix},
       {"testRecoveryCostUsesOnlyUncoveredPages",

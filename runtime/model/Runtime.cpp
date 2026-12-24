@@ -4350,6 +4350,12 @@ Runtime::prefillAsync(const BatchPlan &plan,
           item.tokenCount - Impl::captureRows(outputs.captures[lane]);
       impl->states.updateLengths(entry.stateLane, lengths);
       entry.promptComplete = nextLength == entry.promptTokens;
+      // A restored lane reconstructs its draft from the compressed window.
+      // Use that same representation before the isolated cold suffix.
+      if (item.rebuildDraftOnCommit && !entry.promptComplete &&
+          lengths.hasCompleteDraftWindow(kDraftCacheStride))
+        entry.draftRebuild = Impl::Request::DraftRebuild{
+            static_cast<uint32_t>(lengths.draftBase), lengths.draftLength};
       ModelStepResult result{entry.id, item.tokenCount, {}, false,
                              DecodeStage::Regular, 0, 0};
       if (entry.promptComplete && !entry.replayingGeneration) {

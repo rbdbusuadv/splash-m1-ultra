@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <span>
 #include <sstream>
@@ -465,6 +466,13 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
               : bound == protocol::ShortfallBound::MaxMemory ? "--max-memory"
                                                              : "this Mac's memory") +
              " allow; omit it or pass at most " + std::to_string(planContext));
+  }
+  if (const char *opt = std::getenv("SPLASH_QWEN4_ALIGN_REPLAY");
+      opt && std::string_view(opt) == "1" && config.resources.lanes == 1 &&
+      config.resources.verifyRows == model::VerifyRows::All && config.resources.exactCachedStates &&
+      std::holds_alternative<model::Qwen4ExpLayout>(config.resources.model.target)) {
+    config.nativeLoop.engine.alignReplayTail = true;
+    logLine("Qwen4: aligned greedy replay tail enabled");
   }
   config.nativeLoop.engine.vocabularySize =
       config.resources.model.capabilities.vocabularySize;
