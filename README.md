@@ -12,7 +12,9 @@ Wall time includes the request and response, excluding model load and warm-up. C
 
 ### Muse Glimmer 1.5 Q4_K_S v6 replay at 128K
 
-The [experimental Muse option](docs/muse-preserve-cold.md) matched the archived 128-token answer in 12/12 requests across two builds. The original engine already matched that answer in 6/6 requests. The option reuses 126,976 input tokens and recomputes the final 4,096. With the same compiler and SDK, median RAM replay rose from **2.89 s to 26.76 s** and SSD replay from **3.22 s to 26.95 s**. The option remains off by default.
+The [32-token replay experiment](docs/muse-match-prefill.md) matched the archived 128-token output in all six requests, as did the original cache. Median RAM replay was **3.04 s** versus **2.89 s** originally. SSD replay was **3.37 s** versus **3.22 s**. The [earlier 4,096-token experiment](docs/muse-preserve-cold.md) took 26.76 s and 26.95 s respectively.
+
+**Longer answers diverged.** On the same 128K input, cold and RAM replay produced different complete programs even though the first 128 tokens matched. See the [functional checks](docs/muse-match-prefill.md#answer-checks). Both experimental options remain off by default.
 
 ### Qwen4 replay preserving the cold answer
 
@@ -22,7 +24,7 @@ The [complete program check](docs/qwen4-preserve-cold.md#complete-program-check)
 
 ### Cache consistency standard for all three models
 
-Run the [128K replay check](docs/replay-128k.md) alongside cold benchmarks. Each model must reproduce its cold completion byte for byte on four RAM hits. Qwen4 and Muse must also match after a verified SSD restore. Nano supports RAM replay only. The default check requires 131,040 tokens reused and 32 recomputed. The [Qwen4](docs/qwen4-preserve-cold.md) and [Muse](docs/muse-preserve-cold.md) replay experiments use separate checks for 126,976 reused and 4,096 recomputed tokens.
+Run the [128K replay check](docs/replay-128k.md) alongside cold benchmarks. Each model must reproduce its cold completion byte for byte on four RAM hits. Qwen4 and Muse must also match after a verified SSD restore. Nano supports RAM replay only. The default check requires 131,040 tokens reused and 32 recomputed. The [Qwen4](docs/qwen4-preserve-cold.md) and [earlier Muse](docs/muse-preserve-cold.md) full-command experiments use separate checks for 126,976 reused and 4,096 recomputed tokens.
 
 **[128K results with the Qwen4 patch](docs/replay-128k-results.md)** on the unified review build showed cold wall times within 0.4% of the previous unified benchmark. Qwen4 matched its cold answer on 10 of 10 replays and Nano on 4 of 4. Muse Glimmer 1.5 Q4_K matched on 0 of 5. The same discrepancy occurred on the unpatched build. All five Muse replays agreed with one another on both builds.
 
