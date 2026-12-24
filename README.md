@@ -10,6 +10,10 @@ A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/spla
 
 Wall time includes the request and response, excluding model load and warm-up. Compare builds within each model. The tokenisers fit different amounts of source text into the same token budget.
 
+### Cache consistency standard for all three models
+
+Run the [128K replay check](docs/replay-128k.md) alongside cold benchmarks. Each model must reproduce its cold completion byte for byte on four RAM hits. Qwen4 and Muse must also match after a verified SSD restore. Nano supports RAM replay only. Every hit must reuse 131,040 tokens and prefill the final 32.
+
 ### Qwen4 cache consistency at 128K
 
 The [opt-in fix for issue #1](https://github.com/rbdbusuadv/splash-m1-ultra/issues/1) produced **one byte-identical answer across two cold runs and 20 replays** on the [unified build](https://github.com/rbdbusuadv/splash-m1-ultra/commit/96e9696812ba29c14cfdcbb58b9a0c16e1dbd636). Each hit reused 131,040 tokens and processed 32. Automatic verification produced three distinct answers in eight replays.

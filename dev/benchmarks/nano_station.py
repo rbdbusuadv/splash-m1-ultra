@@ -190,7 +190,7 @@ def check_settings(state):
     require(not state["metrics"]["drafted_tokens"], "Disable speculative decoding")
 
 
-def run(url, model, ids, *, replay=False):
+def warm_up(url, model):
     transport = client()
     state = transport.call(url, "/status")
     check_settings(state)
@@ -203,6 +203,12 @@ def run(url, model, ids, *, replay=False):
     state = transport.call(url, "/status")
     check_settings(state)
     transport.require(state["cache"]["prompt_tokens"] == 3, "Unexpected warm-up traffic")
+    return state
+
+
+def run(url, model, ids, *, replay=False):
+    transport = client()
+    state = warm_up(url, model)
     payload = dict(model=model, prompt=ids, max_tokens=128, temperature=0,
                    ignore_eos=True, cache_salt=secrets.token_hex(16))
     diagnostics = {}
