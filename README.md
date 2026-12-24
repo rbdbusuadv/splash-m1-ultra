@@ -10,6 +10,12 @@ A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/spla
 
 Wall time includes the request and response, excluding model load and warm-up. Compare builds within each model. The tokenisers fit different amounts of source text into the same token budget.
 
+### Qwen4 cache consistency at 128K
+
+The [opt-in fix for issue #1](https://github.com/rbdbusuadv/splash-m1-ultra/issues/1) produced **one byte-identical answer across two cold runs and 20 replays** on the [unified build](https://github.com/rbdbusuadv/splash-m1-ultra/commit/96e9696812ba29c14cfdcbb58b9a0c16e1dbd636). Each hit reused 131,040 tokens and processed 32. Automatic verification produced three distinct answers in eight replays.
+
+Median cold wall time was **100.491 s** against **100.482 s** for a fresh control. Median RAM replay time was **1.077 s** against **1.148 s**. The new answer differs from the historical cold answer. Exact state used 44.06 MiB more for the first stored cache. The [128K comparison and reproduction steps](docs/qwen4-replay.md) cover the setting changes, SSD checks and limits.
+
 ### One build for all three models at 128K
 
 **All three models matched their own archived answers byte for byte** on revision `59ff8c53`. Each used the same Splash executable and Metal libraries on a 48-core M1 Ultra with 64 GiB of memory. Nano’s two runs are shown as medians.
