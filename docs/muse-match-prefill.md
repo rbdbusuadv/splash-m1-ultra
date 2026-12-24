@@ -45,7 +45,21 @@ For the correctness check, we extracted the last Python block from each distinct
 
 The final programs regenerate this particular input from formulas in their main routines. We also called their parsers directly on the decoded reports and checked every record. Regeneration would miss arbitrary edits to the data. The earlier incomplete snippet and extra prose also make the raw answers unsuitable for direct execution.
 
-The longer replies show that the 128-token regression test alone cannot establish full-answer equality. We have no comparable archived full-length control for the original engine, so this experiment cannot attribute the divergence to the new option. One prompt also cannot establish general accuracy. Keep the option disabled pending further investigation.
+### Original cache at full answer length
+
+We repeated the full-answer check on an isolated copy of the original Muse build with both experimental replay options disabled. The model, input IDs, server settings, output ceiling and stopping rules matched the longer trial above. Each final program had to run on its own, pass its tests and agree with the independent reference. Wording and implementation could differ.
+
+| Source | Reused input tokens | Output tokens | Final program tests | Records matched | Stations matched |
+|---|---:|---:|---:|---:|---:|
+| Cold | 0 | 3,262 | 6/6 | 5,741/5,741 | 71/71 |
+| RAM | 131,040 | 3,608 | 7/7 | 5,741/5,741 | 71/71 |
+| SSD after restart | 131,040 | 3,608 | 7/7 | 5,741/5,741 | 71/71 |
+
+All three answers stopped naturally. RAM and SSD produced the same final program. It differed from the cold program. All three returned **4,258,815 units** and correctly ranked station 55 first with 61,993 units. The restarted process read 1,833,861,120 bytes from disk and recomputed only 32 input tokens.
+
+The final programs passed an additional input check. Changing one morning value from zero to one increased the overall total and the affected station total by one when we passed the edited text to the parser and analysis functions. The main routines still generate the original records from formulas. To analyse changed reports, use the parser. The opening snippet in each reply requires a variable named `text` and cannot run on its own.
+
+Both the original cache and the experimental option returned correct final programs on this task. In the separate speed test with 128 output tokens, the original cache returned RAM and SSD replies about 0.15 seconds sooner. We saw no accuracy advantage for the option on this prompt.
 
 ## Reproduce the performance test
 

@@ -14,7 +14,7 @@ Wall time includes the request and response, excluding model load and warm-up. C
 
 The [32-token replay experiment](docs/muse-match-prefill.md) matched the archived 128-token output in all six requests, as did the original cache. Median RAM replay was **3.04 s** versus **2.89 s** originally. SSD replay was **3.37 s** versus **3.22 s**. The [earlier 4,096-token experiment](docs/muse-preserve-cold.md) took 26.76 s and 26.95 s respectively.
 
-**Longer answers diverged.** On the same 128K input, cold and RAM replay produced different complete programs even though the first 128 tokens matched. See the [functional checks](docs/muse-match-prefill.md#answer-checks). Both experimental options remain off by default.
+**Full-answer correctness at 128K.** The original Muse cache and the experimental option both produced correct final programs on cold, RAM and SSD requests. Implementations varied. Each passed its own tests and matched all 5,741 complete records and 71 station totals. See the [original cache results](docs/muse-match-prefill.md#original-cache-at-full-answer-length). Both experimental options remain off by default.
 
 ### Qwen4 replay preserving the cold answer
 
