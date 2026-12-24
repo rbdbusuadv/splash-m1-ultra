@@ -1,5 +1,7 @@
 # Mistral 5 Nano Unbound at 128K on the unified M1 build
 
+> Historical results at `b8b47c45`. The [follow-up investigation](nano-cause.md) identifies two causes and restores the archived answer. The FP8 reproduction steps below also apply to the follow-up. Use the historical revision to reproduce this report.
+
 **The FP8 candidate produced the same 624-byte answer on two independent starts and both cached replays.** Its median prefill was **764.16 tokens/s** and generation was **44.95 tokens/s**. The previous unified build measured 763.48 and 44.82 tokens/s on the same machine with the same GPU limit. A difference below 0.3% in this small sample is consistent with similar cold performance. Generation was 0.73% below the single archived run at 45.28 tokens/s.
 
 The most useful change for this workload was successful prefix reuse. Repeating the identical FP8 request took **2.96 seconds** at the median, with the first token after about **130 ms**. The previous build failed to save its replay point. No replay time is available for that control.

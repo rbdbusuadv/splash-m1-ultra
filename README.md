@@ -10,9 +10,20 @@ A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/spla
 
 Wall time includes the request and response, excluding model load and warm-up. Compare builds within each model. The tokenisers fit different amounts of source text into the same token budget.
 
-### Nano stability review at 128K
+### Nano answer consistency at 128K
 
-**The revised FP8 build returned a byte-identical answer across two cold starts and two cached repeats.** That answer differs from both historical continuations. The prior unified build also repeated its own answer. These checks measure consistency on one prompt.
+**Both clean starts and both cached repeats now match the original 600-byte Nano answer.** The previous review fixed the order of GPU attention keys. This update also makes Nano's first long prefill batch independent of warm-up time under the default GPU settings. The [controlled comparison](docs/nano-cause.md) shows how each change affects the winning token.
+
+| Mistral 5 Nano Unbound, FP8 | Cold runs | Prefill tokens/s | Generation tokens/s | First token (s) | Wall (s) | Peak GiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Original archive | 1 | 763.81 | 45.28 | 171.61 | 174.48 | 50.47 |
+| Ordered keys and aligned prefill | 2 | 763.79 | 45.07 | 171.61 | 174.46 | 50.41 |
+
+Median identical-prompt replay was **2.95 s** with 131,040 cached inputs. Both cold tests used the full 131,072-token prompt and 128 greedy outputs at a server capacity of 262,144. This is a review build.
+
+### Earlier Nano stability review at `b8b47c45`
+
+The first ordering review repeated its own FP8 answer but differed from both historical continuations. The prior unified build also repeated its own answer. These checks measure consistency on one prompt.
 
 | Nano Unbound | Cold runs | Prefill tokens/s | Generation tokens/s | Wall time | Peak memory |
 |---|---:|---:|---:|---:|---:|
