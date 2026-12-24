@@ -49,6 +49,9 @@ struct CommandLimits final {
   // whose reach is bounded saturates below it. Passes do not lower a layer's pairs, as a pass does not split a layer
   // and the GPU's wait limit binds each layer; fewer rows do. A planning bound; the runtime does not refuse it.
   uint64_t attentionPairs = std::numeric_limits<uint64_t>::max();
+  // Start a long, isolated prefill with one aligned tile
+  // so the previous request's timing cannot select its first tile.
+  bool startPrefillAtAlignment = false;
   bool operator==(const CommandLimits &) const = default;
 };
 

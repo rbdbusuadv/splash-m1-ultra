@@ -253,7 +253,8 @@ void ResidentDecoder::clearPages(std::span<const uint32_t> pages) {
 }
 
 CommandLimits ResidentDecoder::commandLimits() const noexcept {
-  return {.commandRows = kRows, .lanes = 1};
+  return {.commandRows = kRows, .lanes = 1,
+          .startPrefillAtAlignment = !model_.options().aneMixer && !model_.options().aneFfn};
 }
 
 CommandWork ResidentDecoder::prefillWork(std::span<const PrefillLane> lanes, uint32_t, uint32_t) const {

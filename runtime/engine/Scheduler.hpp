@@ -330,6 +330,8 @@ private:
     std::optional<double> starved;
     Phase phase = Phase::Queued;
     uint32_t promptProcessed = 0;
+    // Replanning a command does not count. A replay starts a new prefill.
+    bool prefillStarted = false;
     // Set by suspendForResources: the request comes back through
     // resumeFromResources, never through resourcesReady.
     bool suspended = false;
@@ -420,7 +422,8 @@ private:
   // command's time a row, fewer where the leader's layers reach more
   // attention pairs: whole multiples of the tail alignment where one is set,
   // else halving from a chunk; a chunk before any command was measured or
-  // without a bound.
+  // without a bound. A target with startPrefillAtAlignment begins a bounded
+  // multi-command prompt or replay with one aligned tile at the default bound.
   [[nodiscard]] uint32_t isolatedRows(const Lane &leader) const;
   // The leader's rows less a tail of up to kPrefillTailRows past a multiple
   // of the tail alignment, where they finish its prompt.

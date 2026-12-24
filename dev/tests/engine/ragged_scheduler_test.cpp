@@ -1974,6 +1974,74 @@ void testIsolatedPrefillStaysWithinItsBound() {
           "the snapshot did not report the isolated bound");
 }
 
+// Three warm-up tokens took 67 to 22,952 ms on the M1 Ultra. The old
+// bound picked different first tiles for the same 128K Nano prompt.
+void testIsolatedPrefillStartsAtAlignment() {
+  SchedulerConfig config{.limits = {.commandRows = 512, .lanes = 1, .startPrefillAtAlignment = true},
+                         .isolatedBoundMilliseconds = kDefaultPrefillCommandMilliseconds,
+                         .isolatedBuffers = 2,
+                         .tailAlignment = 128,
+                         .contendedFloorRows = 256};
+  for (double warmup : {0.0, 67.06, 73.45, 127.05, 571.02, 22951.71}) {
+    Sim sim(test::kDense27B, config);
+    if (warmup) measureACommand(sim, 1, 3, warmup);
+    sim.lane(2, 0, 131072);
+    require(rowsOf(sim.plan()) == 128, "previous timing changed the first isolated command");
+    sim.shapes.push_back({.requestId = 2, .rowCap = 32});
+    require(rowsOf(sim.plan()) == 32, "a first command exceeded a capture cut");
+    sim.shapes.clear();
+    completePrefill(sim, sim.plan(), {.wallMilliseconds = 100.0});
+    for (unsigned i = 0; i < 255; ++i) {
+      const BatchPlan next = sim.plan();
+      require(rowsOf(next) == 512, "a previous request changed a full 128K prefill tile");
+      completePrefill(sim, next, {.wallMilliseconds = 670.0});
+    }
+    require(rowsOf(sim.plan()) == 384, "the last 128K command changed shape");
+    sim.scheduler.suspendForResources(2);
+    sim.scheduler.resumeFromResources(2, 32, 131072);
+    require(rowsOf(sim.plan()) == 128, "a replay kept the previous timing");
+    completePrefill(sim, sim.plan(), {.wallMilliseconds = 4100.0});
+    require(rowsOf(sim.plan()) == 64, "a slow first command did not bound its successor");
+  }
+
+  Sim cached(test::kDense27B, config);
+  cached.lane(1, 4096, 8192);
+  require(rowsOf(cached.plan()) == 128, "a long append missed its first command");
+  Sim tail(test::kDense27B, config);
+  tail.lane(1, 131040, 32);
+  require(rowsOf(tail.plan()) == 32, "a cached tail exceeded its remaining rows");
+  Sim shortPrompt(test::kDense27B, config);
+  shortPrompt.lane(1, 0, 512);
+  require(rowsOf(shortPrompt.plan()) == 512, "a single command was split");
+  Sim contended(test::kDense27B, config);
+  contended.decoder(1);
+  contended.lane(2, 0, 8192);
+  completeDecode(contended);
+  require(rowsOf(contended.plan()) == 256, "the first command ignored the contended floor");
+
+  config.limits.startPrefillAtAlignment = false;
+  Sim other(test::kDense27B, config);
+  measureACommand(other, 1, 3, 127.05);
+  other.lane(2, 0, 131072);
+  require(rowsOf(other.plan()) == 64, "a target without the option lost its adaptive first command");
+  config.limits.startPrefillAtAlignment = true;
+  config.isolatedBuffers = 1;
+  Sim command(test::kDense27B, config);
+  measureACommand(command, 1, 3, 67.06);
+  command.lane(2, 0, 131072);
+  require(rowsOf(command.plan()) == 64, "the first tile ignored the command-wide bound");
+  config.isolatedBuffers = 2;
+  config.isolatedBoundMilliseconds = 500.0;
+  Sim tight(test::kDense27B, config);
+  measureACommand(tight, 1, 3, 67.06);
+  tight.lane(2, 0, 131072);
+  require(rowsOf(tight.plan()) == 64, "the first tile ignored a tighter buffer bound");
+  config.isolatedBoundMilliseconds = kUnboundedPrefillCommand;
+  Sim full(test::kDense27B, config);
+  full.lane(1, 0, 8192);
+  require(rowsOf(full.plan()) == 512, "unbounded prefill was cut");
+}
+
 // With tail alignment a prompt's last command a few rows past a multiple of
 // it ends on the multiple: 288 rows run as 256, leaving 32. More than 32
 // past (300), at most two multiples (256 + 16 is 272, past two: 256), and no
@@ -2345,6 +2413,7 @@ constexpr test::TestCase kTests[] = {
     {"testAnAbandonedCommandsRowsCountOnce", testAnAbandonedCommandsRowsCountOnce},
     {"testPassesYieldToAHigherPriority", testPassesYieldToAHigherPriority},
     {"testIsolatedPrefillStaysWithinItsBound", testIsolatedPrefillStaysWithinItsBound},
+    {"testIsolatedPrefillStartsAtAlignment", testIsolatedPrefillStartsAtAlignment},
     {"testAlignedPrefillLeavesItsTail", testAlignedPrefillLeavesItsTail},
     {"testTheContendedFloorIsConfigured", testTheContendedFloorIsConfigured},
     {"testAFirstPassDoesNotEndStarvation", testAFirstPassDoesNotEndStarvation},

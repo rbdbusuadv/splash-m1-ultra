@@ -187,6 +187,7 @@ void Scheduler::resumeFromResources(uint64_t id, uint32_t processed,
   request.rowsCounted = std::max(request.rowsCounted, processed) -
                         (request.promptProcessed - std::min(request.promptProcessed, processed));
   request.promptProcessed = processed;
+  request.prefillStarted = false;
   request.spec.prefillTokens = replayTokens;
   request.phase = Phase::Prefill;
   request.suspended = false;
@@ -596,7 +597,16 @@ uint32_t Scheduler::cutRows(const Lane &leader) const {
 }
 
 uint32_t Scheduler::isolatedRows(const Lane &leader) const {
-  if (!measured_ || !std::isfinite(config_.isolatedBoundMilliseconds) || measured_->milliseconds <= 0.0)
+  if (!std::isfinite(config_.isolatedBoundMilliseconds))
+    return kChunk;
+  // A short warm-up can cross a projection split threshold just from
+  // startup time. Measure one aligned tile of this prompt instead. Keep
+  // tighter command or buffer bounds adaptive even on the first tile.
+  if (config_.limits.startPrefillAtAlignment && !leader.request->prefillStarted &&
+      leader.remaining() > config_.limits.commandRows && config_.tailAlignment &&
+      config_.isolatedBoundMilliseconds >= kDefaultPrefillCommandMilliseconds && config_.isolatedBuffers >= 2)
+    return config_.tailAlignment;
+  if (!measured_ || measured_->milliseconds <= 0.0)
     return kChunk;
   // As cutRows: the last command's time a row, more where this lane's layers
   // reach more pairs than its heaviest did. Its fixed part counts as rows,
@@ -852,6 +862,7 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
         throw std::logic_error("prefill completion row count changed");
       }
       request.promptProcessed += result.consumedPromptTokens;
+      request.prefillStarted = true;
       // A stop token or a one-token budget is selected by prefill itself; a
       // constrained prompt waits for the mask its first token needs.
       if (result.finished) {
