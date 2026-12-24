@@ -16,6 +16,8 @@ Run the [128K replay check](docs/replay-128k.md) alongside cold benchmarks. Each
 
 **[128K results with the Qwen4 patch](docs/replay-128k-results.md)** on the unified review build showed cold wall times within 0.4% of the previous unified benchmark. Qwen4 matched its cold answer on 10 of 10 replays and Nano on 4 of 4. Muse Glimmer 1.5 Q4_K matched on 0 of 5. The same discrepancy occurred on the unpatched build. All five Muse replays agreed with one another on both builds.
 
+**[Muse Glimmer 1.5 Uncensored Q4_K_S v6 at 128K](docs/replay-128k-results.md#muse-q4_k_s-at-128k)** matched its cold answer on all four RAM hits and the SSD restore in a separate test on the pre-patch unified engine. Each replay reused 131,040 tokens. This result covers one prompt and one checkpoint.
+
 ### Qwen4 cache consistency at 128K
 
 The [opt-in fix for issue #1](https://github.com/rbdbusuadv/splash-m1-ultra/issues/1) produced **one byte-identical answer across two cold runs and 20 replays** on the [unified build](https://github.com/rbdbusuadv/splash-m1-ultra/commit/96e9696812ba29c14cfdcbb58b9a0c16e1dbd636). Each hit reused 131,040 tokens and processed 32. Automatic verification produced three distinct answers in eight replays.

@@ -64,3 +64,17 @@ The previous unified cold benchmark disabled SSD caching. These Qwen4 and Muse t
 The system recorded 53,716 swap-out pages (839.3 MiB) in Nano's full window, including startup and warm-up. These are machine-wide counters. Nano reported normal memory pressure. Qwen4 and Muse recorded no swap-outs in their patched test windows. All three completed without reported Metal or capacity errors.
 
 Follow the [128K replay procedure](replay-128k.md) using one isolated server per series. Each request used the model's published 131,072 input IDs and 128 greedy output tokens. Generation throughput measures the 127 intervals after the first token. Server startup, warm-up and restart are excluded from wall time. Time to first token is reported by the engine. The CSV leaves replay prefill rates blank because only 32 tokens were recomputed. Output labels A and B identify distinct byte sequences within a model, in order of first appearance. The completion comparison covers the full UTF-8 text. Each model used one synthetic prompt. This tests repeatability and leaves answer quality unassessed.
+
+## Muse Q4_K_S at 128K
+
+**All five replays matched the cold answer byte for byte** for Muse Glimmer 1.5 Uncensored Q4_K_S v6. This separate series used the [pre-patch unified engine](https://github.com/rbdbusuadv/splash-m1-ultra/tree/bf220c749bb9bc7be62e580776f4ef4a470a7853), a 524,288-token context limit, BF16 KV, eight draft rows, full verification, Accelerate, one request lane and a 32 GiB persistent cache. The [standard replay client](replay-128k.md) sent the published 131,072 input tokens and requested 128 greedy output tokens each time.
+
+| Request | Count | Tokens reused per request | Wall time |
+|---|---:|---:|---:|
+| Cold | 1 | 0 | 609.522 s |
+| RAM | 4 | 131,040 | 2.886 s median |
+| SSD after restart | 1 | 131,040 | 3.217 s |
+
+Cold prefill reached **215.95 tokens/s** and generation reached **50.35 tokens/s**. Peak engine memory was 19.79 GiB. Each response accepted 104 of 163 draft proposals. The new server process read 1.71 GiB from SSD and recomputed 32 tokens. The [CSV](replay-128k-results.csv) labels this series as a control and compares it with the earlier cold answer for the same Q4_K_S checkpoint.
+
+The earlier Q4_K series used different target weights and a 132,096-token limit. The two series cannot isolate the effect of quantisation or predict consistency on other prompts. The Qwen4 replay option applies only to Qwen4.
