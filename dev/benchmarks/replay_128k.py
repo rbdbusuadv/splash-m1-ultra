@@ -18,7 +18,11 @@ require = client.require
 PROMPTS = {"qwen4": qwen4_128k.prompt, "muse": muse_station.prompt, "nano": nano_station.prompt}
 COUNT = 131072
 PREFIX = COUNT - 32
-QWEN_CHUNK_PREFIX = COUNT - 4096
+CHUNK_PREFIX = COUNT - 4096
+# The reviewed Muse reference is specific to the Q4_K_S v6 target at 512K capacity.
+MUSE_TARGET = "Muse-Glimmer-1.5-30B-Uncensored.Q4_K_S.v6.gguf"
+MUSE_TARGET_SHA256 = "f5d5b72d1dd4dcf46a4ba33a15489392e5f328fdf4225ed842ea58bef03a5ed9"
+MUSE_COLD_SHA256 = "839940d63c1c29d7d21623362aab380b01ebc2afdc021ae9d4b6d28ea8de56b7"
 # The original unaligned 128-token greedy completion, independent of the server under test.
 QWEN_COLD_SHA256 = "5a00d1163e4b7ba260d89edf33eb4bc29aa655e0b8f0417178d4405a4815bac1"
 # Separate end-to-end regression. Compare bytes only, never execute model output.
@@ -27,7 +31,7 @@ QWEN_PROGRAM_TOKENS = 1509
 REPEATS = 4
 
 
-def profile(family, state, ssd):
+def profile(family, state, ssd, *, muse_cold_chunk=False):
     """Keep the cache identity private and compare it across the entire series."""
     if family == "nano":
         nano_station.check_settings(state)
@@ -58,6 +62,12 @@ def profile(family, state, ssd):
         require("glimmer" in name and "1.5" in name and "q4_k" in name
                 and identity["kv"]["format"] == "bf16" and state["verify_rows"] == "all",
                 "Expected Muse Glimmer 1.5 Q4_K with BF16 and full verification")
+        if muse_cold_chunk:
+            require(plan["model"]["model_name"].split("/")[-1] == MUSE_TARGET
+                    and identity["kv"].get("target_model_sha256") == MUSE_TARGET_SHA256,
+                    "Muse cold chunk replay requires the reviewed Q4_K_S v6 target")
+            require(state["maximum_context_tokens"] == 524288,
+                    "Muse cold chunk replay requires a 524288-token context")
     return (identity, state["maximum_context_tokens"], state["verify_rows"],
             state["instance"]["model"], disk["persistent"], disk["limit_bytes"])
 
@@ -78,16 +88,17 @@ def check_counters(before, after, source, prefix=PREFIX, output_size=client.OUTP
                 "SSD restore unconfirmed")
 
 
-def run(family, url, ssd=False, *, qwen_cold_chunk=False, qwen_program=False):
+def run(family, url, ssd=False, *, qwen_cold_chunk=False, qwen_program=False, muse_cold_chunk=False):
     qwen_cold_chunk = qwen_cold_chunk or qwen_program
     output_size = QWEN_PROGRAM_TOKENS if qwen_program else client.OUTPUT_SIZE
     require(not qwen_cold_chunk or family == "qwen4", "--qwen-cold-chunk requires Qwen4")
+    require(not muse_cold_chunk or family == "muse", "--muse-cold-chunk requires Muse")
     require(not ssd or family != "nano", "Nano supports in-process replay only")
-    prefix = QWEN_CHUNK_PREFIX if qwen_cold_chunk else PREFIX
+    prefix = CHUNK_PREFIX if qwen_cold_chunk or muse_cold_chunk else PREFIX
     _, ids, _ = PROMPTS[family]()
     require(len(ids) == COUNT, "Expected 128K token IDs")
     state = client.call(url, "/status")
-    expected = profile(family, state, ssd)
+    expected = profile(family, state, ssd, muse_cold_chunk=muse_cold_chunk)
     if qwen_cold_chunk:
         require(state["verify_rows"] == "all" and state["identity"]["cache"]["cached_states"] == "exact",
                 "Qwen4 cold chunk replay requires full verification and exact cached states")
@@ -107,7 +118,8 @@ def run(family, url, ssd=False, *, qwen_cold_chunk=False, qwen_program=False):
         def validate(after):
             nonlocal state
             require(state["instance"]["id"] == after["instance"]["id"], "Unexpected server change")
-            require(profile(family, after, ssd) == expected, "Server settings changed")
+            require(profile(family, after, ssd, muse_cold_chunk=muse_cold_chunk) == expected,
+                    "Server settings changed")
             check_counters(state, after, source, prefix, output_size)
             state = after
 
@@ -127,7 +139,8 @@ def run(family, url, ssd=False, *, qwen_cold_chunk=False, qwen_program=False):
         input()
         previous = state["instance"]["id"]
         state = client.call(url, "/status")
-        require(profile(family, state, ssd) == expected, "Settings changed across restart")
+        require(profile(family, state, ssd, muse_cold_chunk=muse_cold_chunk) == expected,
+                "Settings changed across restart")
         require(state["instance"]["id"] != previous and state["cache"]["prompt_tokens"] == 0
                 and state["disk"]["taken_back"]["states"] > 0, "Expected a fresh process with saved states")
         measure("disk")
@@ -138,9 +151,13 @@ def run(family, url, ssd=False, *, qwen_cold_chunk=False, qwen_program=False):
                   cached_states=state["identity"]["cache"]["cached_states"] if family != "nano" else None,
                   ssd="verified" if ssd else ("unsupported" if family == "nano" else "untested"),
                   distinct_answers=answers, passed=answers == 1, trials=trials)
-    if qwen_cold_chunk:
-        reference = QWEN_PROGRAM_SHA256 if qwen_program else QWEN_COLD_SHA256
-        result["reference"] = "qwen4-program" if qwen_program else "qwen4-128"
+    if qwen_cold_chunk or muse_cold_chunk:
+        if muse_cold_chunk:
+            reference = MUSE_COLD_SHA256
+            result["reference"] = "muse-q4_k_s-v6-128"
+        else:
+            reference = QWEN_PROGRAM_SHA256 if qwen_program else QWEN_COLD_SHA256
+            result["reference"] = "qwen4-program" if qwen_program else "qwen4-128"
         result["cold_reference_match"] = trials[0]["output_sha256"] == reference
         result["passed"] = answers == 1 and result["cold_reference_match"]
     return result
@@ -151,6 +168,9 @@ def main():
     parser.add_argument("family", choices=PROMPTS)
     parser.add_argument("--run", required=True, metavar="ORIGIN", help="fresh local test server")
     parser.add_argument("--ssd", action="store_true", help="pause for a server restart and check SSD reuse")
+    parser.add_argument("--muse-cold-chunk", action="store_true",
+                        help="require Muse Q4_K_S v6 with 524288 context, BF16, full verification, "
+                             "a 4096-token replay and the original cold answer")
     parser.add_argument("--qwen-cold-chunk", action="store_true",
                         help="require Qwen4 full verification, exact states, a 4096-token replay "
                              "and the original cold answer")
@@ -159,10 +179,12 @@ def main():
                              "against the reviewed reference instead of timing 128 output tokens")
     args = parser.parse_args()
     result = run(args.family, args.run, args.ssd, qwen_cold_chunk=args.qwen_cold_chunk,
-                 qwen_program=args.qwen_program)
+                 qwen_program=args.qwen_program, muse_cold_chunk=args.muse_cold_chunk)
     print(json.dumps(result), flush=True)
     if args.qwen_cold_chunk or args.qwen_program:
         require(result["cold_reference_match"], "Qwen4 cold completion differs from the original cold answer")
+    if args.muse_cold_chunk:
+        require(result["cold_reference_match"], "Muse cold completion differs from the original cold answer")
     require(result["passed"], "Cached completion differs from cold completion")
 
 

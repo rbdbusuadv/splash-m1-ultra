@@ -1610,10 +1610,14 @@ void testAlignedReplayTail() {
   using Captures = std::vector<std::pair<uint32_t, uint64_t>>;
   enum class Mode { Greedy, Disabled, Sampled, Refused };
   const auto check = [](Mode mode, uint32_t tokens, uint32_t generationPrompt,
-                        uint32_t resume, const Rows &cold, const Rows &warm, const Captures &captures) {
-    test::EngineHarness h({.pages = 1024,
-                           .engine = {.replayColdChunk = mode != Mode::Disabled},
-                           .shape = [](Executor &e) { e.lanes = e.maximumLanes = 1; }});
+                        uint32_t resume, const Rows &cold, const Rows &warm, const Captures &captures,
+                        uint32_t commandRows = model::ExecutionLimits::prefillTokenBudget) {
+    test::EngineHarness h({.pages = 1024 + tokens / KvCache::pageTokens,
+                           .engine = {.coldReplayChunkRows = mode == Mode::Disabled ? 0u : commandRows},
+                           .shape = [commandRows](Executor &e) {
+                             e.lanes = e.maximumLanes = 1;
+                             e.groupRows = commandRows;
+                           }});
     if (mode == Mode::Refused)
       h.model.denyReservationAt = 4096;
     Rows steps;
@@ -1660,6 +1664,27 @@ void testAlignedReplayTail() {
   check(Mode::Refused, 8192, 0, 0, {4096, 4096}, {4096, 4096}, {{8160, 8192}});
   for (const auto mode : {Mode::Disabled, Mode::Sampled})
     check(mode, 8192, 0, 8160, {4096, 4096}, {32}, {{8160, 8192}});
+
+  // Accelerated Muse runs 2048 rows per command. The last page of a
+  // one-command prompt would restore a compressed draft. Replay it cold.
+  check(Mode::Greedy, 2048, 0, 0, {2048}, {2048}, {{2016, 2048}}, 2048);
+  // With 4097 tokens, the final page is exactly a draft window beyond
+  // the first command. A 4096-row alignment would miss this valid hit.
+  check(Mode::Greedy, 4097, 0, 2048, {2048, 2048, 1}, {2048, 1},
+        {{2048, 2048}, {4096, 4096}}, 2048);
+  check(Mode::Greedy, 8192, 0, 4096, {2048, 2048, 2048, 2048}, {2048, 2048},
+        {{4096, 4096}, {8160, 8192}}, 2048);
+  check(Mode::Refused, 8192, 0, 0, Rows(4, 2048), Rows(4, 2048), {{8160, 8192}}, 2048);
+  for (const auto mode : {Mode::Disabled, Mode::Sampled})
+    check(mode, 2048, 0, 2016, {2048}, {32}, {{2016, 2048}}, 2048);
+
+  // At 128K the last page is 32 rows before the end. One command
+  // would leave only 2016 rows to rebuild the draft at that boundary.
+  Captures longPrompt;
+  for (uint32_t depth = 4096; depth <= 126976; depth += 4096)
+    longPrompt.emplace_back(depth, depth);
+  longPrompt.emplace_back(131040, 131072);
+  check(Mode::Greedy, 131072, 0, 126976, Rows(64, 2048), {2048, 2048}, longPrompt, 2048);
 }
 
 // An unrelated turn may hold a state *within* the allowed prefix but away

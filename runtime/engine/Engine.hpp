@@ -50,8 +50,9 @@ inline constexpr uint32_t kProjectedOutputTokens = 4096;
 // vocabulary or its governor, which the bootstrap sets from the model, its
 // memory plan and the governor (connectToGovernor).
 struct EngineConfig final {
-  // For greedy Qwen4 replay, reproduce the last cold prefill command.
-  bool replayColdChunk = false;
+  // For greedy text replay, reproduce cold prefill's final commands.
+  // Zero disables this policy. The bootstrap selects the model's stride.
+  uint32_t coldReplayChunkRows = 0;
   uint32_t maxContext = 0;
   uint32_t vocabularySize = 0;
   // Patches per image the server's --max-image-pixels allows; zero rejects
@@ -864,7 +865,7 @@ private:
   // there is a checkpoint.
   [[nodiscard]] static uint32_t
   replayStateBoundary(const Request &request) noexcept;
-  [[nodiscard]] static PromptIdentity lookupIdentity(const Request &active) noexcept;
+  [[nodiscard]] PromptIdentity lookupIdentity(const Request &active) const noexcept;
   // replayStateBoundary while the lane replays only its prompt.
   [[nodiscard]] static uint32_t
   promptReplayBoundary(const Request &request) noexcept;

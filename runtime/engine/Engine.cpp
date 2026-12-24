@@ -161,12 +161,12 @@ void Engine::submit(EngineRequest value) {
   requestState.replayTokens = requestState.promptTokens;
   requestState.outputLimit = value.maxNewTokens;
   requestState.request = std::move(value);
-  if (config_.replayColdChunk && requestState.request.sampling.temperature == 0 &&
+  if (config_.coldReplayChunkRows && requestState.request.sampling.temperature == 0 &&
       requestState.request.images.empty() && requestState.request.scoreTokens.empty()) {
     // Keep the original final state capture intact: its position also
     // determines which draft rows and which GDN scan ranges cold prefill uses.
     // Restore before it by a full draft window, on a natural command boundary.
-    constexpr uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
+    const uint32_t chunk = config_.coldReplayChunkRows;
     constexpr uint32_t window = model::ExecutionLimits::draftContextTokens;
     const uint32_t last = promptReplayBoundary(requestState);
     requestState.coldReplayPoint = last > window ? (last - window) / chunk * chunk : 0;
@@ -984,11 +984,11 @@ uint32_t Engine::replayStateBoundary(const Request &active) noexcept {
   return (active.replayTokens - 1) / KvCache::pageTokens * KvCache::pageTokens;
 }
 
-PromptIdentity Engine::lookupIdentity(const Request &active) noexcept {
+PromptIdentity Engine::lookupIdentity(const Request &active) const noexcept {
   PromptIdentity identity = promptIdentity(active.request);
   // Recovering a lane's own progress is distinct from a fresh prompt hit.
   if (active.coldReplayPoint && !active.replayCountEnd && active.replayTokens == active.promptTokens) {
-    identity.replayChunk = model::ExecutionLimits::prefillTokenBudget;
+    identity.replayChunk = config_.coldReplayChunkRows;
     identity.replayThrough = *active.coldReplayPoint;
   }
   return identity;

@@ -1,5 +1,6 @@
 #include "engine/Bootstrap.hpp"
 #include "StderrLine.hpp"
+#include "ops/Linear.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -471,7 +472,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
       opt && std::string_view(opt) == "1" && config.resources.lanes == 1 &&
       config.resources.verifyRows == model::VerifyRows::All && config.resources.exactCachedStates &&
       std::holds_alternative<model::Qwen4ExpLayout>(config.resources.model.target)) {
-    config.nativeLoop.engine.replayColdChunk = true;
+    engineConfig.coldReplayChunkRows = model::ExecutionLimits::prefillTokenBudget;
     logLine("Qwen4: cold chunk replay enabled");
   }
   config.nativeLoop.engine.vocabularySize =
@@ -523,6 +524,17 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   } catch (...) {
     fail(std::move(base), RuntimeBootstrapStage::ModelCreation,
          "modelRuntime creation failed with an unknown exception");
+  }
+  // Accelerated Glimmer has one 2048-row chunk per command. Check the
+  // runtime's actual geometry too: streaming can change the plan at startup.
+  if (const char *opt = std::getenv("SPLASH_MUSE_REPLAY_COLD_CHUNK");
+      opt && std::string_view(opt) == "1" && config.resources.lanes == 1 &&
+      config.resources.verifyRows == model::VerifyRows::All &&
+      config.resources.kvFormat == kv::Format::BFloat16 &&
+      std::holds_alternative<model::MuseGlimmerLayout>(config.resources.model.target) &&
+      ops::museAccelerateEnabled() && modelRuntime->commandLimits().commandRows == ops::kMuseAccelerateRows) {
+    engineConfig.coldReplayChunkRows = modelRuntime->commandLimits().commandRows;
+    logLine("Muse: cold chunk replay enabled");
   }
   // The parser and engine consume the same resolved ceiling. In automatic
   // mode it cannot be known until resource planning has measured the device.

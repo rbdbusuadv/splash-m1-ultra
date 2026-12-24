@@ -8,12 +8,15 @@ from unittest.mock import patch
 from dev.benchmarks import replay_128k as bench
 
 
-def status(family):
+def status(family, muse_cold_chunk=False):
     qwen = family == "qwen4"
     nano = family == "nano"
     name = {"qwen4": bench.qwen4_128k.MODEL, "muse": "Muse-Glimmer-1.5-Q4_K_S",
             "nano": "Mistral-5-Nano-Unbound"}[family]
     kv = {"format": "fp8_e4m3" if nano else "nvfp4" if qwen else "bf16"}
+    if muse_cold_chunk:
+        name = "models/Muse-Glimmer-1.5-30B-Uncensored.Q4_K_S.v6.gguf"
+        kv["target_model_sha256"] = "f5d5b72d1dd4dcf46a4ba33a15489392e5f328fdf4225ed842ea58bef03a5ed9"
     return {
         "instance": {"id": "first", "model": name}, "ready": True,
         "weights": {"released": False, "restoring": False}, "kv": kv,
@@ -34,8 +37,16 @@ def status(family):
 
 
 class ReplayTests(unittest.TestCase):
-    def exercise(self, family, *, fault=None, ssd=True, cold_chunk=False, program=False):
-        state = status(family)
+    def exercise(self, family, *, fault=None, ssd=True, cold_chunk=False, program=False, muse_cold_chunk=False):
+        state = status(family, muse_cold_chunk)
+        if fault == "target name":
+            state["memory_plan"]["model"]["model_name"] = "Muse-Glimmer-1.5-30B-Uncensored.Q4_K_S.v5.gguf"
+        if fault == "target hash":
+            state["identity"]["kv"]["target_model_sha256"] = "0" * 64
+        if fault == "other context":
+            state["maximum_context_tokens"] = 262144
+        if fault == "fp8":
+            state["identity"]["kv"]["format"] = "fp8_e4m3"
         if fault == "auto":
             state["verify_rows"] = "auto"
         if fault == "int8":
@@ -44,7 +55,9 @@ class ReplayTests(unittest.TestCase):
         self.output = io.StringIO()
 
         def restart():
-            state.update(status(family))
+            state.update(status(family, muse_cold_chunk))
+            if fault == "changed name":
+                state["memory_plan"]["model"]["model_name"] = "Muse-Glimmer-1.5-Q4_K"
             state["instance"]["id"] = "first" if fault == "no restart" else "second"
             state["disk"]["taken_back"]["states"] = 1
             if fault == "settings":
@@ -60,7 +73,7 @@ class ReplayTests(unittest.TestCase):
                 return {"usage": {"completion_tokens": 1}}
             self.requests.append(data.copy())
             disk = state["instance"]["id"] == "second"
-            prefix = 126976 if (cold_chunk or program) and fault != "old prefix" else 131040
+            prefix = 126976 if (cold_chunk or program or muse_cold_chunk) and fault != "old prefix" else 131040
             cached = prefix if len(self.requests) > 1 else 0
             source = "disk" if disk else "memory" if cached else None
             if disk:
@@ -95,6 +108,8 @@ class ReplayTests(unittest.TestCase):
             args.append("--qwen-program")
         if cold_chunk:
             args.append("--qwen-cold-chunk")
+        if muse_cold_chunk:
+            args.append("--muse-cold-chunk")
         with patch.object(bench.client, "call", call), patch("builtins.input", restart), \
                 patch.object(bench.nano_station.time, "sleep"), patch("sys.argv", args), \
                 patch("sys.stdout", self.output), patch("sys.stderr", io.StringIO()):
@@ -117,6 +132,46 @@ class ReplayTests(unittest.TestCase):
                 self.assertTrue(all(data == initial for data in self.requests))
                 self.assertNotIn(initial["cache_salt"], self.output.getvalue())
                 self.assertNotIn("answer ", self.output.getvalue())
+
+    def test_muse_cold_chunk_replays_and_checks_reference(self):
+        with patch.object(bench, "MUSE_COLD_SHA256", hashlib.sha256(b"answer").hexdigest()):
+            result = self.exercise("muse", muse_cold_chunk=True)
+            self.assertTrue(result["passed"])
+            self.assertTrue(result["cold_reference_match"])
+            self.assertEqual(result["reference"], "muse-q4_k_s-v6-128")
+            self.assertEqual(result["ssd"], "verified")
+            self.assertEqual([r["cached_tokens"] for r in result["trials"]], [0] + [126976] * 5)
+            self.assertEqual([r["prefill_tokens"] for r in result["trials"]], [131072] + [4096] * 5)
+            for request in self.requests:
+                self.assertEqual((request["temperature"], request["max_tokens"], request["ignore_eos"]),
+                                 (0, 128, True))
+            for fault in ("ram", "ssd"):
+                with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, "Cached completion differs"):
+                    self.exercise("muse", muse_cold_chunk=True, fault=fault)
+
+    def test_muse_cold_chunk_rejects_consistently_wrong_answer(self):
+        self.assertEqual(bench.MUSE_COLD_SHA256,
+                         "839940d63c1c29d7d21623362aab380b01ebc2afdc021ae9d4b6d28ea8de56b7")
+        with self.assertRaisesRegex(ValueError, "original cold answer"):
+            self.exercise("muse", muse_cold_chunk=True, ssd=False)
+        result = json.loads(self.output.getvalue())
+        self.assertEqual(result["distinct_answers"], 1)
+        self.assertFalse(result["cold_reference_match"])
+        self.assertFalse(result["passed"])
+
+    def test_muse_cold_chunk_guards(self):
+        for family in ("nano", "qwen4"):
+            with self.subTest(family=family), patch.object(bench.client, "call") as call:
+                with self.assertRaisesRegex(ValueError, "requires Muse"):
+                    bench.run(family, "test", muse_cold_chunk=True)
+                call.assert_not_called()
+        for fault, reason in (("auto", "full verification"), ("fp8", "BF16"),
+                              ("target name", "Q4_K_S v6"), ("target hash", "Q4_K_S v6"),
+                              ("changed name", "Q4_K_S v6"), ("other context", "524288"),
+                              ("old prefix", "token counts"), ("reported prefix", "matched prefix"),
+                              ("reuse count", "prefix reuse"), ("disk count", "SSD token count")):
+            with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, reason):
+                self.exercise("muse", muse_cold_chunk=True, fault=fault)
 
     def test_qwen_cold_chunk_replays_and_checks_reference(self):
         with patch.object(bench, "QWEN_COLD_SHA256", hashlib.sha256(b"answer").hexdigest()):
