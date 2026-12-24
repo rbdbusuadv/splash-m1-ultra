@@ -10,6 +10,18 @@ A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/spla
 
 Wall time includes the request and response, excluding model load and warm-up. Compare builds within each model. The tokenisers fit different amounts of source text into the same token budget.
 
+### One build for all three models at 128K
+
+**All three models matched their own archived answers byte for byte** on revision `59ff8c53`. Each used the same Splash executable and Metal libraries on a 48-core M1 Ultra with 64 GiB of memory. Nano’s two runs are shown as medians.
+
+| Model | Cold runs | Prefill tokens/s | Generation tokens/s | First token (s) | Wall (s) | Peak GiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B Unbound oQ45 | 1 | 1,317.35 | 125.18 | 99.50 | 100.58 | 25.35 |
+| Muse Glimmer 1.5 30B Q4_K | 1 | 218.17 | 55.82 | 600.79 | 603.12 | 19.37 |
+| Mistral 5 Nano Unbound MXFP4_MOE | 2 | 763.79 | 45.07 | 171.61 | 174.46 | 50.41 |
+
+Qwen4 generation was 5.9% below the original tuned result of 133.05 tokens/s and close to the later control at 124.62 tokens/s. This comparison checks compatibility. A single run per model for Qwen4 and Muse cannot establish a speedup. See the [settings, changes from baseline and replay limits](docs/unified-m1.md#verified-build-at-128k).
+
 ### Nano answer consistency at 128K
 
 **Both clean starts and both cached repeats now match the original 600-byte Nano answer.** The previous review fixed the order of GPU attention keys. This update also makes Nano's first long prefill batch independent of warm-up time under the default GPU settings. The [controlled comparison](docs/nano-cause.md) shows how each change affects the winning token.

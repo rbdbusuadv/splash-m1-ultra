@@ -1,5 +1,37 @@
 # One Splash M1 build for three models at 128K
 
+## Verified build at 128K
+
+Revision `59ff8c53` runs all three models on the same [executable and Metal libraries](nano-cause.md#reproduction-and-limits). Four cold requests across the three models each reproduced their model’s original answer. The [Nano ordering investigation](nano-cause.md) explains what changed since the earlier comparison.
+
+| Model | Cold runs | Prefill tokens/s | Generation tokens/s | First token (s) | Wall (s) | Peak GiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B Unbound oQ45 | 1 | 1,317.35 | 125.18 | 99.50 | 100.58 | 25.35 |
+| Muse Glimmer 1.5 30B Q4_K | 1 | 218.17 | 55.82 | 600.79 | 603.12 | 19.37 |
+| Mistral 5 Nano Unbound MXFP4_MOE | 2 | 763.79 | 45.07 | 171.61 | 174.46 | 50.41 |
+
+The tests used the model-specific station inputs on a 48-core M1 Ultra with 64 GiB of memory. Each fresh process received 131,072 uncached prompt tokens and produced 128 greedy tokens. The server reported zero matched input tokens. First-token time includes queueing. Generation covers the next 127 intervals. Wall time excludes model loading and warm-up. Nano’s two runs are summarised by their median.
+
+| Model | Prefill vs archive | Generation vs archive | Wall time vs archive |
+|---|---:|---:|---:|
+| Qwen4-35B-A3B Unbound oQ45 | -0.06% | -5.91% | +0.12% |
+| Muse Glimmer 1.5 30B Q4_K | +0.28% | -0.08% | -0.28% |
+| Mistral 5 Nano Unbound MXFP4_MOE | -0.003% | -0.46% | -0.01% |
+
+The [earlier paired tests](#fresh-control-with-the-original-tuned-qwen4-build) measured 124.62 tokens/s on the original Qwen4 build, below the archive’s 133.05. The current run accepted 101 of 186 draft proposals. We cannot attribute the difference from the archive to the unified build. Both Qwen4 and Muse have only one cold sample at this revision.
+
+### Reproducing the current results
+
+Follow the [128K procedure](#reproduce-the-128k-comparison) using revision `59ff8c53` for all three models. Keep Qwen4 at 524,288 tokens with NVFP4 and automatic DFlash2 verification. The Muse benchmark uses the original Q4_K checkpoint, BF16, full verification and 132,096 tokens of capacity. Other checkpoints need their own measurements. For Nano use the [FP8 procedure](nano-stability.md#reproduction) at 262,144 tokens and the default GPU scheduling bounds. The [earlier native test failures](#test-coverage-and-open-issues) remain open.
+
+### Cache behaviour
+
+The cold benchmarks disable SSD caching. For ongoing sessions Qwen4 and Muse support `--persistent-cache` with a nonzero SSD allowance. Remove `--max-cache-disk 0` when enabling it. Each model can restore its own matching prompt prefix from a previous session. A change near the start of the prompt may reduce reuse. The [cache documentation](server.md#persistent-cache) covers storage, quotas and eviction.
+
+Nano supports replay while its process stays alive. The resident Nano engine rejects `--persistent-cache`. Its in-memory replay timing measures a separate request in the same process.
+
+## Earlier build at 128K
+
 > Historical results for revision `c7b11372`. The [Nano stability follow-up](nano-stability.md) covers the changes since these measurements. Check out the historical revision to inspect the original kernel and reproduce the earlier diagnostics.
 
 **Review candidate.** On the 48-core M1 Ultra with 64 GiB of unified memory, one build completed all three workloads. Qwen4 and Muse matched their archived outputs byte for byte. **Both unified Nano runs produced the same answer, which differed from the archive and fresh control.** Keep the existing builds in service until the Nano difference is understood.
