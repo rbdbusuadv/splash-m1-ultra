@@ -24,6 +24,14 @@ Wall time includes the request and response, excluding model load and warm-up. C
 
 **[Mistral 5 Nano Unbound at 128K](docs/mistral-5-nano.md)** returned its first token in 171.61 seconds using direct decoding without a draft model. This branch includes the Nano benchmark client. Repeating the run requires a separate Nano-compatible build.
 
+### Qwen4 cache consistency at 128K
+
+The [opt-in fix for issue #1](https://github.com/rbdbusuadv/splash-m1-ultra/issues/1) produced **one byte-identical answer across two cold runs and 20 replays** on the [unified build](https://github.com/rbdbusuadv/splash-m1-ultra/commit/96e9696812ba29c14cfdcbb58b9a0c16e1dbd636). Each hit reused 131,040 tokens and processed 32. Automatic verification produced three distinct answers in eight replays.
+
+Median cold wall time was **100.491 s** against **100.482 s** for a fresh control. Median RAM replay time was **1.077 s** against **1.148 s**. The new answer differs from the historical cold answer. Exact state used 44.06 MiB more for the first stored cache. The [128K comparison and reproduction steps](docs/qwen4-replay.md) cover the setting changes, SSD checks and limits.
+
+This branch includes the [backport](https://github.com/rbdbusuadv/splash-m1-ultra/commit/57e045261254001d4bd660a2d2186d67fa605081). The 128K figures above come from the unified build.
+
 ### Reproduce the 128K inputs
 
 Verify the exact synthetic inputs offline with Python 3.10 or newer. Add `--text` to read a prompt or `--ids` to export its token array.
