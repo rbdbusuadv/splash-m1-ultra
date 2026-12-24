@@ -50,6 +50,9 @@ inline constexpr uint32_t kProjectedOutputTokens = 4096;
 // vocabulary or its governor, which the bootstrap sets from the model, its
 // memory plan and the governor (connectToGovernor).
 struct EngineConfig final {
+  // Optional single-lane Qwen4 experiment. Match the command boundary and
+  // draft window a later restore of this prompt will use.
+  bool alignReplayTail = false;
   uint32_t maxContext = 0;
   uint32_t vocabularySize = 0;
   // Patches per image the server's --max-image-pixels allows; zero rejects

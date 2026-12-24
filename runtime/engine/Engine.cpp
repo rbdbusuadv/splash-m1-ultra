@@ -1846,11 +1846,26 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
   // a state boundary whose capture is refused, ends there: it is planned
   // again with its rows up to it, which the others may fill. The first is
   // known before any state's buffers are taken.
+  const auto alignedBoundary = [&](const Request &active) -> uint32_t {
+    if (!config_.alignReplayTail || !prefill || plan.items.size() != 1 ||
+        active.request.sampling.temperature != 0 || !active.request.images.empty() ||
+        !active.request.scoreTokens.empty() || active.replayTokens != active.promptTokens)
+      return 0;
+    return promptReplayBoundary(active);
+  };
   bool cut = false;
   for (size_t index = 0; prefill && index < plan.items.size(); ++index) {
     const BatchItem &item = plan.items[index];
     Request &active = request(item.requestId);
-    const uint32_t end = awaitedBoundary(active, item.promptOffset + item.tokenCount);
+    uint32_t end = awaitedBoundary(active, item.promptOffset + item.tokenCount);
+    // Isolate the final suffix once. Do not count this planned boundary as
+    // a capture lost to resource pressure.
+    const uint32_t boundary = alignedBoundary(active);
+    if (item.promptOffset < boundary && boundary < end) {
+      active.rowCap = boundary - item.promptOffset;
+      cut = true;
+      continue;
+    }
     if (end != item.promptOffset + item.tokenCount) {
       active.rowCap = end - item.promptOffset;
       ++counters_.captureCuts;
@@ -1912,6 +1927,9 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
           std::span<const uint32_t>(active.exactTokens)
               .subspan(scheduled.promptOffset, scheduled.tokenCount);
     item.stateCaptures = std::move(states[index]);
+    const uint32_t boundary = alignedBoundary(active);
+    item.rebuildDraftOnCommit = boundary && item.logicalPosition + item.tokenCount == boundary &&
+                               !item.stateCaptures.empty() && item.stateCaptures.back().tokens == boundary;
     items.push_back(std::move(item));
   }
   return Prepared::Runnable;
