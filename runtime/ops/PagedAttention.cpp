@@ -1,4 +1,6 @@
 #include "ops/PagedAttention.hpp"
+#include "ops/Linear.hpp"
+#include "ops/MuseReplay.hpp"
 
 #include "ops/AttentionPlanning.hpp"
 #include "ops/BufferExtent.hpp"
@@ -297,6 +299,12 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const bool sparse = selectsBlocks(layout);
   AttentionPlan plan(layout, queryHeads, sparse, kernel.sinks,
                      static_cast<uint32_t>(std::min<uint64_t>(slots, std::numeric_limits<uint32_t>::max())));
+  const bool glimmer = pieceWork && tile == AttentionTile::Register && gpuCores == 48 && !sparse &&
+      layout.format == kv::Format::BFloat16 && queryHeads == 32 && layout.kvHeads == 2 &&
+      layout.headDimension == 128 && (variant.windowTokens == 0 || variant.windowTokens == 2047) &&
+      sequences.size() == 1;
+  const bool mirror = glimmer && MuseReplayPlan::applies(sequences.front().chunk_tokens) &&
+      (sequences.front().chunk_tokens + sequences.front().committed_tokens) % kMuseAccelerateRows == 0;
   uint64_t splitReads = 0;
   for (const kv::ChunkedPrefillParams &chunk : sequences) {
     const uint32_t tiles = kv::attentionTiles(chunk.chunk_tokens);
@@ -316,6 +324,14 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
         sparse ? tiles : prefillAttentionPieceTiles(attended, chunk.chunk_tokens, pieceWork);
     uint32_t splits = attentionSplits(pieceTiles, pages, variant.windowTokens, calibration.pagesPerSplit,
                                             layout.kvHeads, tile, gpuCores);
+    if (mirror) {
+      // Retain the actual row extent, reproducing only the full command's reduction order.
+      const uint32_t history = static_cast<uint32_t>(visible - kMuseAccelerateRows);
+      const uint32_t lookback = variant.windowTokens ? std::min(history, variant.windowTokens) : history;
+      const uint32_t coldTiles = prefillAttentionPieceTiles(lookback, kMuseAccelerateRows, pieceWork);
+      splits = attentionSplits(coldTiles, pages, variant.windowTokens, calibration.pagesPerSplit,
+                               layout.kvHeads, tile, gpuCores);
+    }
     if (sparse && tiles == 1 && variant.selectedBlocks) {
       const uint64_t historyBlocks =
           (visible + SPLASH_ATTENTION_BLOCK_TOKENS - 1) / SPLASH_ATTENTION_BLOCK_TOKENS;
@@ -362,10 +378,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
       kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" + halves : "_split") + sgf, suffix);
   // On the 48-core Apple7 register path run two simdgroups at a
   // time. Keep the small Muse groups on the measured 2048-row shape.
-  if (tile == AttentionTile::Register && gpuCores == 48 && pieceWork && !sparse &&
-      layout.format == kv::Format::BFloat16 && queryHeads == 32 && layout.kvHeads == 2 &&
-      layout.headDimension == 128 && (variant.windowTokens == 0 || variant.windowTokens == 2047) &&
-      sequences.size() == 1 && sequences.front().chunk_tokens == 2048) {
+  if (glimmer && (sequences.front().chunk_tokens == kMuseAccelerateRows || mirror)) {
     plan.groupsPerPart_ = 4;
     plan.splitPipeline_ += "_small";
   }

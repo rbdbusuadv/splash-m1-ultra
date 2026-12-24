@@ -1,6 +1,7 @@
 #include "engine/Engine.hpp"
 #include "AwakeClock.hpp"
 #include "Supervision.hpp"
+#include "ops/Linear.hpp"
 #include "engine/EngineAllocate.hpp"
 
 #include <algorithm>
@@ -1286,6 +1287,13 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   const bool resuming = scheduler_.suspended(active.request.id);
   active.admissionProbe.reset();
   const uint32_t resumeBoundary = lookup.resumeBoundary();
+  // A normal page hit ending at the last tile of a complete cold command.
+  // Leave partial prompts, recovery and scoring on their original paths.
+  active.matchMusePrefill = config_.museReplayRows && !resuming && lookup.state && resumeBoundary &&
+                            active.promptTokens % ops::kMuseAccelerateRows == 0 &&
+                            active.promptTokens - resumeBoundary == config_.museReplayRows &&
+                            active.request.sampling.temperature == 0 && active.request.images.empty() &&
+                            active.request.scoreTokens.empty();
   // The blocks a resume restores past those the request published are blocks
   // another request computed, which its replay reads; the chain a start
   // restores is its cached prefix instead. Either way the restored chain is
@@ -1933,6 +1941,9 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
       item.inputTokens =
           std::span<const uint32_t>(active.exactTokens)
               .subspan(scheduled.promptOffset, scheduled.tokenCount);
+    item.matchMusePrefill = prefill && active.matchMusePrefill && plan.items.size() == 1 &&
+                            item.tokenCount == config_.museReplayRows &&
+                            item.logicalPosition + item.tokenCount == active.promptTokens;
     item.stateCaptures = std::move(states[index]);
     items.push_back(std::move(item));
   }

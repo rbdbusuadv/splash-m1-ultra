@@ -1,4 +1,5 @@
 #include "model/Runtime.hpp"
+#include "ops/MuseReplay.hpp"
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
 #include "metal/abi/GDN.h"
 #include "model/RuntimeInstrumentation.hpp"
@@ -2662,8 +2663,10 @@ struct Runtime::Impl {
       }
       model.sequences = sequences[c];
     }
-    const std::vector<MetalBuffer> finalHidden =
-        targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn);
+    const std::vector<MetalBuffer> finalHidden = [&] {
+      const ops::MuseReplayPlan replay(items.size() == 1 && items.front().matchMusePrefill);
+      return targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn);
+    }();
     for (uint32_t c = 0; ends && c < chunks.size(); ++c) addDraftContext(graph, chunks, c);
 
     PrefillOutputs outputs;

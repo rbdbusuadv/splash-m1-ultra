@@ -8,6 +8,7 @@
 #include "TestRegistry.hpp"
 #include "benchmarks/PrefillWork.hpp"
 #include "engine/Engine.hpp"
+#include "ops/MuseReplay.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -1602,6 +1603,67 @@ void testDefaultCheckpointRestoresLatestCommittedPrefix() {
           "branch completion did not keep its last checkpoint beside its replay state");
 }
 
+// The matched plan keeps the ordinary last page and only changes how the
+// target processes the remaining rows on a greedy cache hit.
+void testMuseMatchedPrefill() {
+  using Plan = ops::MuseReplayPlan;
+  static_assert(Plan::tailRows == KvCache::pageTokens);
+  require(!Plan::applies(32), "replay planning unexpectedly enabled");
+  {
+    const Plan replay(true);
+    require(Plan::applies(32) && !Plan::applies(2048), "matched the wrong command");
+    {
+      const Plan ordinary(false);
+      require(!Plan::applies(32), "nested ordinary plan inherited replay");
+    }
+    require(Plan::applies(32), "outer plan lost its replay flag");
+  }
+  require(!Plan::applies(32), "replay planning leaked past the target graph");
+
+  for (const uint32_t tokens : {2048u, 8192u}) {
+    for (const bool enabled : {false, true}) {
+      test::EngineHarness h({.pages = 1024,
+                             .engine = {.museReplayRows = enabled ? Plan::tailRows : 0u},
+                             .shape = [](Executor &e) {
+                               e.lanes = e.maximumLanes = 1;
+                               e.groupRows = 2048;
+                             }});
+      std::vector<uint32_t> prompt(tokens, 7);
+      std::vector<uint32_t> rows;
+      uint32_t marked = 0;
+      h.model.commandTimes = [&](const BatchPlan &plan, std::span<const ModelBatchItem> items) {
+        for (const auto &item : items) {
+          if (plan.kind == WorkKind::Prefill) rows.push_back(item.tokenCount);
+          if (item.matchMusePrefill) {
+            require(plan.kind == WorkKind::Prefill && item.tokenCount == 32 &&
+                        item.logicalPosition + 32 == tokens,
+                    "matched an ineligible prefill");
+            ++marked;
+          }
+        }
+        return test::CommandTimes{};
+      };
+      for (uint64_t id = 1; id <= 3; ++id) {
+        rows.clear();
+        marked = 0;
+        auto turn = h.request(id, prompt);
+        turn.sampling.temperature = id == 3 ? 0.8F : 0;
+        h.engine.submit(std::move(turn));
+        h.runUntilIdle();
+        require(h.events.completedCount == id, "Muse replay request did not complete");
+        require(marked == (enabled && id == 2 ? 1u : 0u), "wrong matched prefill count");
+        if (id == 1) {
+          require(rows == std::vector<uint32_t>(tokens / 2048, 2048), "changed cold prompt shape");
+        } else {
+          require(rows == std::vector<uint32_t>{32} && h.model.restoredDraft &&
+                      h.events.starts.back() == tokens - 32, "changed prefix reuse");
+        }
+      }
+      h.cache.checkInvariants();
+    }
+  }
+}
+
 // Greedy replay must reproduce cold prefill's original final command(s).
 // It still publishes the ordinary final page for clients using the normal
 // lookup policy. Only the start of a cold chunk can serve the greedy retry.
@@ -1769,6 +1831,7 @@ void testCheckpointsSkipNearResumeAndReplayBoundaries() {
 
 std::span<const test::TestCase> checkpointsTests() {
   static constexpr test::TestCase kTests[] = {
+      {"testMuseMatchedPrefill", testMuseMatchedPrefill},
       {"testAlignedReplayTail", testAlignedReplayTail},
       {"testColdReplayProbeRefresh", testColdReplayProbeRefresh},
       {"testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix",

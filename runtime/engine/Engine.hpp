@@ -53,6 +53,8 @@ struct EngineConfig final {
   // For greedy text replay, reproduce cold prefill's final commands.
   // Zero disables this policy. The bootstrap selects the model's stride.
   uint32_t coldReplayChunkRows = 0;
+  // Reapply the target's full prefill arithmetic only to a restored last tile.
+  uint32_t museReplayRows = 0;
   uint32_t maxContext = 0;
   uint32_t vocabularySize = 0;
   // Patches per image the server's --max-image-pixels allows; zero rejects
@@ -486,6 +488,7 @@ private:
     uint32_t promptTokens = 0;
     // A greedy text request's additional, chunk-aligned replay point.
     std::optional<uint32_t> coldReplayPoint;
+    bool matchMusePrefill = false;
     uint32_t reportedPromptTokens = 0;
     uint32_t replayTokens = 0;
     uint32_t replayCountEnd = 0;  // the deepest completedTokens at any suspension; replay rows below it count

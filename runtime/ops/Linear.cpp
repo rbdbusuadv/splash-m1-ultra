@@ -1,4 +1,5 @@
 #include "Linear.hpp"
+#include "ops/MuseReplay.hpp"
 
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
@@ -343,6 +344,10 @@ LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection 
 LinearPlan Linear::plan(const Projection &p, uint32_t rows, LinearEpilogue epilogue, const Projection *gate,
                         uint32_t chunkRows) const {
   const LinearWorkload w{{p.outputSize, p.inputSize}, rows, epilogue};
+  // Reuse the full command's K partitions even for a compacted final layer.
+  // The subplan below still executes only the requested rows.
+  if (step_ == StepKind::Prefill && MuseReplayPlan::applies(chunkRows ? chunkRows : rows))
+    chunkRows = kMuseAccelerateRows;
   if (!chunkRows || chunkRows == rows) return plan(w, p, gate);
   if (rows > chunkRows) throw std::invalid_argument("a plan of a chunk's rows takes rows of its chunk");
   const LinearPlan chunk = plan({w.matrix, chunkRows, epilogue}, p, gate);
@@ -584,6 +589,7 @@ void Linear::addResidualProjection(metal::CommandGraph &graph, metal::MetalBuffe
 // A chunk's rows decide whether its plans run the pair as one, so that a plan
 // of some of its rows computes them as the chunk's does.
 bool Linear::pairs(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {
+  if (step_ == StepKind::Prefill && MuseReplayPlan::applies(chunkRows ? chunkRows : rows)) return false;
   return (chunkRows ? chunkRows : rows) <= kMaximumDecodeTileRows && !ffn.gate->lora && !ffn.up->lora;
 }
 

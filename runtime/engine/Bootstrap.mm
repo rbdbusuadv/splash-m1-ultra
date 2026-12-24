@@ -1,6 +1,7 @@
 #include "engine/Bootstrap.hpp"
 #include "StderrLine.hpp"
 #include "ops/Linear.hpp"
+#include "ops/MuseReplay.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -535,6 +536,21 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
       ops::museAccelerateEnabled() && modelRuntime->commandLimits().commandRows == ops::kMuseAccelerateRows) {
     engineConfig.coldReplayChunkRows = modelRuntime->commandLimits().commandRows;
     logLine("Muse: cold chunk replay enabled");
+  }
+  // Experimental short replay only for the measured Q4_K_S v6 profile.
+  // An explicit request for full-chunk replay takes precedence.
+  if (const char *opt = std::getenv("SPLASH_MUSE_MATCH_PREFILL");
+      opt && std::string_view(opt) == "1" && !engineConfig.coldReplayChunkRows &&
+      family == 7 && resources->backend().capabilities().gpuCoreCount == 48 &&
+      config.resources.lanes == 1 && engineConfig.maxContext == 524288 &&
+      config.resources.verifyRows == model::VerifyRows::All && config.resources.model.draft.blockRows == 8 &&
+      config.resources.kvFormat == kv::Format::BFloat16 &&
+      resources->cacheIdentity().activations == ops::Int8Activations::Off &&
+      std::holds_alternative<model::MuseGlimmerLayout>(config.resources.model.target) &&
+      resources->cacheIdentity().targetModelSha256 == "f5d5b72d1dd4dcf46a4ba33a15489392e5f328fdf4225ed842ea58bef03a5ed9" &&
+      ops::museAccelerateEnabled() && modelRuntime->commandLimits().commandRows == ops::kMuseAccelerateRows) {
+    engineConfig.museReplayRows = ops::MuseReplayPlan::tailRows;
+    logLine("Muse: prefill-matched replay enabled, rows=", engineConfig.museReplayRows);
   }
   // The parser and engine consume the same resolved ceiling. In automatic
   // mode it cannot be known until resource planning has measured the device.

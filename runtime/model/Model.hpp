@@ -471,6 +471,7 @@ struct ModelBatchItem final {
   // by logical page, the j-th page of each block's window unit. Empty
   // without a window.
   std::span<const std::vector<uint32_t>> windowTables{};
+  bool matchMusePrefill = false;
 };
 
 struct ModelStepResult final {
