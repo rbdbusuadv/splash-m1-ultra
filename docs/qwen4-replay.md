@@ -53,48 +53,12 @@ Set `SPLASH_QWEN4_ALIGN_REPLAY=1` in the test server environment. Include these 
 
 Confirm the startup log contains `Qwen4: aligned greedy replay tail enabled`. The alignment switch defaults to off and requires Qwen4, one lane, all rows and exact cached states. The split applies to greedy text generation. Image requests, scoring and sampled requests skip the split. The verification and precision options apply server-wide.
 
-Run the following in Python from the repository root with `TEST_ORIGIN` set to the isolated server's numeric loopback HTTP origin. Use the served model alias if needed. The standard cold benchmark's `--run` mode intentionally requires a different cache policy.
+Run the [standard replay check](replay-128k.md) with the isolated test server's loopback origin in `ORIGIN`.
 
-```python
-import os
-import secrets
-from dev.benchmarks import qwen4_128k as bench
-from dev.benchmarks.station_client import call, require
-
-origin = os.environ["TEST_ORIGIN"]
-_, ids, _ = bench.prompt()
-request = dict(model=bench.MODEL, prompt=ids, temperature=0, max_tokens=128,
-               ignore_eos=True, cache_salt=secrets.token_hex(16))
-
-def complete(source):
-    before = call(origin, "/status")
-    result = call(origin, "/v1/completions", request)
-    after = call(origin, "/status")
-    usage = result["usage"]
-    details = usage["prompt_tokens_details"]
-    cached = 131040 if source else 0
-    require(usage["prompt_tokens"] == len(ids) and usage["completion_tokens"] == 128,
-            "Wrong token counts")
-    require(details["cached_tokens"] == result["timings"]["cache_n"] == cached
-            and details.get("state_source") == source, "Unexpected cache hit")
-    require(after["metrics"]["prefill_input_tokens"] - before["metrics"]["prefill_input_tokens"]
-            == len(ids) - cached, "Unexpected prefill")
-    if source == "disk":
-        require(after["disk"]["read_bytes"] > before["disk"]["read_bytes"]
-                and after["state"]["disk_hits"] == before["state"]["disk_hits"] + 1
-                and after["cache"]["reused_disk_tokens"] - before["cache"]["reused_disk_tokens"]
-                == cached, "SSD restore unconfirmed")
-    return result["choices"][0]["text"].encode("utf-8")
-
-cold = complete(None)
-ram = [complete("memory") for _ in range(4)]
-input("Restart the test server with the same cache, then press Enter when ready. ")
-ssd = complete("disk")
-answers = [cold, *ram, ssd]
-print("Distinct answers", len(set(answers)))
-require(len(set(answers)) == 1, "Completion bytes changed")
+```sh
+python3 dev/benchmarks/replay_128k.py qwen4 --run "$ORIGIN" --ssd
 ```
 
-This is a minimal consistency check. To repeat the timing comparison, follow the eight-request sequence above after restart. A weight release alone can leave the prompt in RAM. Verify the actual state source. For the controls, unset the environment switch and select the verification and cache precision shown in the tables.
+This checks a cold completion, four RAM repeats and an SSD restore. To reproduce the historical timing comparison, follow the eight-request sequence above after restart. For the controls, unset the alignment switch and select the verification and cache precision shown in the tables.
 
 The new native test covers greedy replay, a longer generation prefix, disabled alignment, sampling and refused capture. The unified build and its [M1 Ultra backport](https://github.com/rbdbusuadv/splash-m1-ultra/commit/57e045261254001d4bd660a2d2186d67fa605081) each went from 499 to 500 passing engine tests with the same 70 pre-existing failures. The backport passed the build identity check and the native test. Only the unified build ran the 128K comparison. General determinism under memory pressure, concurrent traffic and other prompts remains unverified.

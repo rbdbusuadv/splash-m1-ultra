@@ -44,7 +44,7 @@ def call(url, path, payload=None):
         conn.close()
 
 
-def measure(url, payload, warm, validate, model, *, speculative=True):
+def measure(url, payload, warm, validate, model, *, speculative=True, cache_source="memory"):
     start = time.monotonic()
     reply = call(url, "/v1/completions", payload)
     wall = time.monotonic() - start
@@ -60,8 +60,10 @@ def measure(url, payload, warm, validate, model, *, speculative=True):
     require(reply["choices"][0]["finish_reason"] == "length", "Unexpected stop reason")
     require(cached == timings["cache_n"] == metrics["cache"]["matched_tokens"],
             "Inconsistent cache accounting")
+    require(not details.get("lost_state"), "Lost a cached state")
     if warm:
-        require(cached > 0 and details["state_source"] == "memory", "Expected memory reuse")
+        require(cache_source in ("memory", "disk") and cached > 0
+                and details["state_source"] == cache_source, f"Expected {cache_source} reuse")
     else:
         require(cached == details["prefix_tokens"] == metrics["cache"]["deduplicated_tokens"] == 0
                 and metrics["cache"]["status"] == "miss", "Discard this trial due to cache reuse")
