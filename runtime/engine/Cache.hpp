@@ -34,6 +34,9 @@ namespace splash::engine {
 struct PromptIdentity final {
   std::span<const ImageSpan> images;
   CacheSalt salt;
+  // Lookup policy only. Never change the tokens, salt or published block keys.
+  uint32_t replayChunk = 0;
+  uint32_t replayThrough = 0;
 };
 
 struct CacheLookup final {
@@ -1104,6 +1107,8 @@ private:
                      PromptIdentity identity) const;
   // The tokens up to the deepest of these blocks that holds a state.
   [[nodiscard]] uint32_t stateTokens(std::span<const uint64_t> blocks) const;
+  [[nodiscard]] std::span<const uint64_t> replayBlocks(
+      std::span<const uint64_t> blocks, PromptIdentity identity) const;
 
   struct Request final {
     // Its blocks' base pages by logical page, and its window tables

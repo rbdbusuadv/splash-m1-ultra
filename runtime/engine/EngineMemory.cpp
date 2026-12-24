@@ -1459,10 +1459,10 @@ void Engine::refreshWantedChains() {
     if (active.lane || active.finalized)
       continue;
     if (active.admissionProbe) {
-      cache_.refresh(*active.admissionProbe, active.exactTokens, promptIdentity(active.request));
+      cache_.refresh(*active.admissionProbe, active.exactTokens, lookupIdentity(active));
       chains.push_back(active.admissionProbe->restoredChain());
     } else {
-      probes.push_back(cache_.probe(active.exactTokens, promptIdentity(active.request)));
+      probes.push_back(cache_.probe(active.exactTokens, lookupIdentity(active)));
     }
   }
   for (const CacheProbe &probe : probes)

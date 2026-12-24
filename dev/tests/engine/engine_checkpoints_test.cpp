@@ -1602,57 +1602,97 @@ void testDefaultCheckpointRestoresLatestCommittedPrefix() {
           "branch completion did not keep its last checkpoint beside its replay state");
 }
 
-// The first greedy turn isolates the same suffix a replay will prefill.
-// Only the command that actually captures the prefix rebuilds its draft.
+// Greedy replay must reproduce cold prefill's original final command(s).
+// It still publishes the ordinary final page for clients using the normal
+// lookup policy. Only the start of a cold chunk can serve the greedy retry.
 void testAlignedReplayTail() {
-  enum class Case { Greedy, GenerationPrompt, Disabled, Sampled, Refused };
-  for (const auto which : {Case::Greedy, Case::GenerationPrompt, Case::Disabled, Case::Sampled, Case::Refused}) {
-    test::EngineHarness h({.engine = {.alignReplayTail = which != Case::Disabled},
-                           .shape = [](Executor &e) { e.maximumLanes = 1; }});
-    constexpr uint32_t tokens = 512;
-    const uint32_t tail = which == Case::GenerationPrompt ? 64 : 32;
-    const uint32_t boundary = tokens - tail;
-    const bool split = which != Case::Disabled && which != Case::Sampled;
-    if (which == Case::Refused)
-      h.model.denyReservationAt = boundary;
-    using Steps = std::vector<std::pair<uint32_t, bool>>;
-    Steps steps;
+  using Rows = std::vector<uint32_t>;
+  using Captures = std::vector<std::pair<uint32_t, uint64_t>>;
+  enum class Mode { Greedy, Disabled, Sampled, Refused };
+  const auto check = [](Mode mode, uint32_t tokens, uint32_t generationPrompt,
+                        uint32_t resume, const Rows &cold, const Rows &warm, const Captures &captures) {
+    test::EngineHarness h({.pages = 1024,
+                           .engine = {.replayColdChunk = mode != Mode::Disabled},
+                           .shape = [](Executor &e) { e.lanes = e.maximumLanes = 1; }});
+    if (mode == Mode::Refused)
+      h.model.denyReservationAt = 4096;
+    Rows steps;
     h.model.commandTimes = [&](const BatchPlan &plan, std::span<const ModelBatchItem> items) {
-      for (const auto &item : items) {
-        if (plan.kind == WorkKind::Prefill)
-          steps.emplace_back(item.tokenCount, item.rebuildDraftOnCommit);
-        else
-          require(!item.rebuildDraftOnCommit, "decode requested a prompt draft rebuild");
-      }
+      if (plan.kind == WorkKind::Prefill)
+        for (const auto &item : items)
+          steps.push_back(item.tokenCount);
       return test::CommandTimes{};
     };
+    const std::vector<uint32_t> prompt(tokens, 7);
     const auto run = [&](uint64_t id) {
-      auto turn = h.request(id, std::vector<uint32_t>(tokens, 7));
-      if (which == Case::GenerationPrompt)
-        turn.generationPromptTokens = 33;
-      if (which == Case::Sampled)
+      auto turn = h.request(id, prompt);
+      turn.generationPromptTokens = generationPrompt;
+      if (mode == Mode::Sampled)
         turn.sampling.temperature = 0.8F;
       h.engine.submit(std::move(turn));
       h.runUntilIdle();
       require(h.events.completedCount == id, "prompt replay did not finish");
     };
     run(1);
-    const Steps expected = split ? Steps{{boundary, which != Case::Refused}, {tail, false}} : Steps{{tokens, false}};
-    require(steps == expected && h.engine.snapshot().captureCuts == 0,
-            "unexpected cold prefill split, draft rebuild or capture cut");
-    if (which == Case::Refused) {
-      require(capturedStates(h.model, 1).empty(), "a refused capture reached the model");
-      continue;
-    }
-    require(capturedStates(h.model, 1) ==
-                std::vector<std::pair<uint32_t, uint64_t>>{{boundary, split ? boundary : tokens}},
-            "prompt replay point was captured in the wrong command");
+    require(steps == cold && h.engine.snapshot().captureCuts == 0,
+            "cold prefill was split at a replay boundary");
+    require(capturedStates(h.model, 1) == captures, "cold capture at the wrong command or depth");
+    require(h.cache.probe(prompt, {}).cachedTokens() == captures.back().first,
+            "the ordinary final page was not available for other requests");
     steps.clear();
     run(2);
-    require(h.events.starts.back() == boundary && h.model.restored == boundary &&
-                h.model.prefillRows == tokens + tail && steps == Steps{{tail, false}},
-            "replay did not reuse the captured prefix and prefill just the tail");
-  }
+    require(h.events.starts.back() == resume && h.model.lastRestoredTokens == resume &&
+                h.model.restored == resume && h.model.prefillRows == 2 * tokens - resume && steps == warm,
+            "replay did not restore the expected prefix and reproduce the original command geometry");
+    require(h.model.restoredDraft == (mode == Mode::Disabled || mode == Mode::Sampled),
+            "greedy replay should materialize a fresh draft window");
+    h.cache.checkInvariants();
+  };
+
+  check(Mode::Greedy, 8192, 0, 4096, {4096, 4096}, {4096}, {{4096, 4096}, {8160, 8192}});
+  // At a partial last chunk, back up far enough for the whole draft window,
+  // including when the generation prompt crosses a page boundary.
+  check(Mode::Greedy, 8193, 0, 4096, {4096, 4096, 1}, {4096, 1}, {{4096, 4096}, {8192, 8192}});
+  check(Mode::Greedy, 6145, 0, 4096, {4096, 2049}, {2049}, {{4096, 4096}, {6144, 6145}});
+  check(Mode::Greedy, 6145, 2, 0, {4096, 2049}, {4096, 2049}, {{6112, 6145}});
+  check(Mode::Greedy, 512, 0, 0, {512}, {512}, {{480, 512}});
+  // A refused chunk capture must never substitute the later unaligned page.
+  check(Mode::Refused, 8192, 0, 0, {4096, 4096}, {4096, 4096}, {{8160, 8192}});
+  for (const auto mode : {Mode::Disabled, Mode::Sampled})
+    check(mode, 8192, 0, 8160, {4096, 4096}, {32}, {{8160, 8192}});
+}
+
+// An unrelated turn may hold a state *within* the allowed prefix but away
+// from a chunk boundary. Neither the scheduler nor the restore may take it.
+void testColdReplayProbeRefresh() {
+  test::EngineHarness h({.pages = 1024});
+  std::vector<uint32_t> prompt(12288, 8);
+  h.cache.beginRequest(1);
+  require(h.cache.ensureTokens(1, prompt.size()).granted(), "fixture could not allocate KV");
+  test::publishBlocks(h.cache, 1, prompt, 12256);
+  const auto publish = [&](uint32_t depth) {
+    h.cache.publishCompositeState(h.cache.blockAt(1, depth), std::make_shared<State>(), false, 1);
+  };
+  publish(4096);
+  publish(8160);
+  publish(12256);
+  PromptIdentity greedy{};
+  greedy.replayChunk = 4096;
+  greedy.replayThrough = 8192;
+  auto probe = h.cache.probe(prompt, greedy);
+  const auto expect = [&](uint32_t depth) {
+    require(probe.cachedTokens() == depth && probe.restoredChain().size() == depth / KvCache::pageTokens &&
+                h.cache.lookup(prompt, greedy, &probe).resumeBoundary() == depth &&
+                h.cache.lookup(prompt, greedy).resumeBoundary() == depth,
+            "probe, refreshed chain and restore chose different cold boundaries");
+  };
+  expect(4096);
+  publish(8192);
+  h.cache.refresh(probe, prompt, greedy);
+  expect(8192);
+  require(h.cache.lookup(prompt, {}).resumeBoundary() == 12256, "cold replay altered ordinary cache keys");
+  h.cache.endRequest(1);
+  h.cache.checkInvariants();
 }
 
 // A checkpoint costs a cached state, its capture and its draft window, so
@@ -1705,6 +1745,7 @@ void testCheckpointsSkipNearResumeAndReplayBoundaries() {
 std::span<const test::TestCase> checkpointsTests() {
   static constexpr test::TestCase kTests[] = {
       {"testAlignedReplayTail", testAlignedReplayTail},
+      {"testColdReplayProbeRefresh", testColdReplayProbeRefresh},
       {"testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix",
        testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix},
       {"testRecoveryCostUsesOnlyUncoveredPages",

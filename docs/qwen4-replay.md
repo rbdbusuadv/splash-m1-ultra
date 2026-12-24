@@ -35,6 +35,8 @@ The first stored cache grew from 1,427.41 to 1,471.47 MiB with exact recurrent s
 
 ## Reproduce
 
+These instructions apply to the [original alignment experiment](https://github.com/rbdbusuadv/splash-m1-ultra/commit/96e9696812ba29c14cfdcbb58b9a0c16e1dbd636). The [new review](qwen4-preserve-cold.md) preserves the original cold path and uses a different switch. The older alignment mode agreed with itself but failed the complete program check.
+
 Use `kelvincht/Qwen4-35B-A3B-Unbound-oQ45-Splash` with BF16 activations, FP32 running state, eight draft rows, automatic embedding streaming and 100% GPU share. Build from the source above and run the checkpoint regression test.
 
 ```sh

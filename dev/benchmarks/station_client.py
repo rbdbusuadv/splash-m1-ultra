@@ -44,7 +44,8 @@ def call(url, path, payload=None):
         conn.close()
 
 
-def measure(url, payload, warm, validate, model, *, speculative=True, cache_source="memory"):
+def measure(url, payload, warm, validate, model, *, speculative=True, cache_source="memory",
+            output_size=OUTPUT_SIZE, finish_reason="length"):
     start = time.monotonic()
     reply = call(url, "/v1/completions", payload)
     wall = time.monotonic() - start
@@ -54,10 +55,10 @@ def measure(url, payload, warm, validate, model, *, speculative=True, cache_sour
     details = usage["prompt_tokens_details"]
     count = len(payload["prompt"])
     require(usage["prompt_tokens"] == timings["prompt_n"] == count, "Unexpected input count")
-    require(usage["completion_tokens"] == timings["predicted_n"] == OUTPUT_SIZE,
+    require(usage["completion_tokens"] == timings["predicted_n"] == output_size,
             "Unexpected output count")
     cached = details["cached_tokens"]
-    require(reply["choices"][0]["finish_reason"] == "length", "Unexpected stop reason")
+    require(reply["choices"][0]["finish_reason"] == finish_reason, "Unexpected stop reason")
     require(cached == timings["cache_n"] == metrics["cache"]["matched_tokens"],
             "Inconsistent cache accounting")
     require(not details.get("lost_state"), "Lost a cached state")
@@ -81,7 +82,7 @@ def measure(url, payload, warm, validate, model, *, speculative=True, cache_sour
     return {
         "trial": "cached follow-up" if warm else "cold",
         "model": model, "gpu_cores": cores,
-        "input_tokens": count, "output_tokens": OUTPUT_SIZE, "cached_tokens": cached,
+        "input_tokens": count, "output_tokens": output_size, "cached_tokens": cached,
         "prefill_tps": timings["prompt_per_second"], "generation_tps": timings["predicted_per_second"],
         "ttft_ms": metrics["request_latency"]["ttft_ms"], "wall_s": wall,
         "peak_gib": state["memory_actual"]["peak_bytes"] / (2**30),

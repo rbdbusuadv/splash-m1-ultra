@@ -466,8 +466,6 @@ struct ModelBatchItem final {
   // cycle's: at most one, the page boundary past logicalPosition that the
   // rows the lane may retain reach (Model::capturesInDecode).
   std::vector<StateCapture> stateCaptures{};
-  // A prompt-tail split that has the complete draft window in this lane.
-  bool rebuildDraftOnCommit = false;
   // With a window, a table per page of a block's window unit
   // (kv::Layout::windowUnitPages), each as long as pageTable: table j holds,
   // by logical page, the j-th page of each block's window unit. Empty

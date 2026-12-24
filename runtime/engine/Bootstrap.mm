@@ -467,12 +467,12 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
                                                              : "this Mac's memory") +
              " allow; omit it or pass at most " + std::to_string(planContext));
   }
-  if (const char *opt = std::getenv("SPLASH_QWEN4_ALIGN_REPLAY");
+  if (const char *opt = std::getenv("SPLASH_QWEN4_REPLAY_COLD_CHUNK");
       opt && std::string_view(opt) == "1" && config.resources.lanes == 1 &&
       config.resources.verifyRows == model::VerifyRows::All && config.resources.exactCachedStates &&
       std::holds_alternative<model::Qwen4ExpLayout>(config.resources.model.target)) {
-    config.nativeLoop.engine.alignReplayTail = true;
-    logLine("Qwen4: aligned greedy replay tail enabled");
+    config.nativeLoop.engine.replayColdChunk = true;
+    logLine("Qwen4: cold chunk replay enabled");
   }
   config.nativeLoop.engine.vocabularySize =
       config.resources.model.capabilities.vocabularySize;

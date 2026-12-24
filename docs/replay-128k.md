@@ -12,7 +12,7 @@ Run this check alongside the cold speed benchmark for every candidate build. Eac
 
 Use Python 3.10 or newer from the repository root. Start a fresh, idle test server with weights loaded and full GPU share. Set `ORIGIN` to its numeric loopback HTTP origin with an explicit port. If the server requires authentication, supply the key through `SPLASH_BENCH_KEY`. The client reads the served model name from `/status`.
 
-For Qwen4 and Muse use one request lane, `--idle-release off` and a separate empty directory for each series with `--persistent-cache --max-cache-disk 32G --cache-dir "$TEST_CACHE"`. Keep the directory through the restart. For Qwen4, follow the [alignment settings](qwen4-replay.md#reproduce) when testing the opt-in fix. Check the startup log on both starts because the server status does not expose the alignment switch.
+For Qwen4 and Muse use one request lane, `--idle-release off` and a separate empty directory for each series with `--persistent-cache --max-cache-disk 32G --cache-dir "$TEST_CACHE"`. Keep the directory through the restart. For the Qwen4 cold-chunk candidate, follow the [Qwen4 review instructions](qwen4-preserve-cold.md#reproduce) and add `--qwen-cold-chunk` to the client command below. The older 32-token check remains the default. Check the startup log on both starts because server status does not expose the replay switch.
 
 Run the command for the loaded model.
 
@@ -29,7 +29,8 @@ Nano requires a [Nano-capable unified build](https://github.com/rbdbusuadv/splas
 ## Interpret results
 
 - Each series starts with a fresh random cache salt. The cold request must miss. Replays keep the salt, prompt IDs and generation settings unchanged.
-- Every replay must reuse 131,040 tokens, prefill exactly 32 more and generate all 128 tokens. SSD checks require a state hit, a positive disk read and 131,040 tokens attributed to SSD reuse.
+- The default check requires 131,040 reused tokens and 32 new prefill tokens. The Qwen4 cold-chunk check requires 126,976 reused tokens and 4,096 new prefill tokens. Both generate 128 tokens. For an SSD pass the server must report a state hit, a positive disk read and the entire reused prefix attributed to SSD.
+- For Qwen4, `--qwen-program` runs a separate functional regression using the same cold-chunk policy and 128K prompt. It requires the reviewed 1,509-token program with a normal stop. The client hashes the answer without running it. This diagnostic uses a different output length and is excluded from the 128-output speed benchmark.
 - The command exits unsuccessfully on a mismatch, unexpected traffic, failed restore or invalid measurement. For completed series the JSON includes per-request timing, output digests, the distinct answer count and the SSD check status. The script omits response text, cache salts, server addresses and local model paths.
 - A full pass requires `passed: true` and `ssd: verified` for Qwen4 and Muse. Omitting `--ssd` gives a partial RAM check labelled `untested` for SSD. Nano reports `unsupported`. A RAM-only pass cannot qualify an SSD restore.
 - Report cold performance and replay wall time separately. Keep model, build and settings fixed for performance comparisons. Passing one synthetic prompt does not establish general determinism.

@@ -18,6 +18,12 @@ require = client.require
 PROMPTS = {"qwen4": qwen4_128k.prompt, "muse": muse_station.prompt, "nano": nano_station.prompt}
 COUNT = 131072
 PREFIX = COUNT - 32
+QWEN_CHUNK_PREFIX = COUNT - 4096
+# The original unaligned 128-token greedy completion, independent of the server under test.
+QWEN_COLD_SHA256 = "5a00d1163e4b7ba260d89edf33eb4bc29aa655e0b8f0417178d4405a4815bac1"
+# Separate end-to-end regression. Compare bytes only, never execute model output.
+QWEN_PROGRAM_SHA256 = "b403be01f9bd94fa436f8bf9e357284d510488fc5bdca3cca14bad6963759a6e"
+QWEN_PROGRAM_TOKENS = 1509
 REPEATS = 4
 
 
@@ -56,28 +62,35 @@ def profile(family, state, ssd):
             state["instance"]["model"], disk["persistent"], disk["limit_bytes"])
 
 
-def check_counters(before, after, source):
+def check_counters(before, after, source, prefix=PREFIX, output_size=client.OUTPUT_SIZE):
     def delta(group, key):
         return after[group][key] - before[group][key]
 
-    cached = PREFIX if source else 0
+    cached = prefix if source else 0
     require(delta("metrics", "prefill_input_tokens") == COUNT - cached
-            and delta("metrics", "decode_output_tokens") == client.OUTPUT_SIZE
+            and delta("metrics", "decode_output_tokens") == output_size
             and delta("cache", "prompt_tokens") == COUNT, "Unexpected token counts or other traffic")
     require(delta("cache", "reused_tokens") == cached, "Unexpected prefix reuse")
-    require(delta("cache", "reused_disk_tokens") == (PREFIX if source == "disk" else 0),
+    require(delta("cache", "reused_disk_tokens") == (prefix if source == "disk" else 0),
             "Unexpected SSD token count")
     if source == "disk":
         require(delta("state", "disk_hits") == 1 and delta("disk", "read_bytes") > 0,
                 "SSD restore unconfirmed")
 
 
-def run(family, url, ssd=False):
+def run(family, url, ssd=False, *, qwen_cold_chunk=False, qwen_program=False):
+    qwen_cold_chunk = qwen_cold_chunk or qwen_program
+    output_size = QWEN_PROGRAM_TOKENS if qwen_program else client.OUTPUT_SIZE
+    require(not qwen_cold_chunk or family == "qwen4", "--qwen-cold-chunk requires Qwen4")
     require(not ssd or family != "nano", "Nano supports in-process replay only")
+    prefix = QWEN_CHUNK_PREFIX if qwen_cold_chunk else PREFIX
     _, ids, _ = PROMPTS[family]()
     require(len(ids) == COUNT, "Expected 128K token IDs")
     state = client.call(url, "/status")
     expected = profile(family, state, ssd)
+    if qwen_cold_chunk:
+        require(state["verify_rows"] == "all" and state["identity"]["cache"]["cached_states"] == "exact",
+                "Qwen4 cold chunk replay requires full verification and exact cached states")
     model = state["instance"]["model"]
     require(state["cache"]["prompt_tokens"] == 0, "Start a fresh test server")
     if family == "nano":
@@ -85,6 +98,9 @@ def run(family, url, ssd=False):
         require(profile(family, state, ssd) == expected, "Profile changed during warm-up")
     payload = dict(model=model, prompt=ids, max_tokens=client.OUTPUT_SIZE, temperature=0,
                    ignore_eos=True, cache_salt=secrets.token_hex(16))
+    if qwen_program:
+        require(state["maximum_context_tokens"] >= COUNT + 4096, "Insufficient program context")
+        payload.update(max_tokens=4096, ignore_eos=False, stop=["```"])
     trials = []
 
     def measure(source):
@@ -92,12 +108,13 @@ def run(family, url, ssd=False):
             nonlocal state
             require(state["instance"]["id"] == after["instance"]["id"], "Unexpected server change")
             require(profile(family, after, ssd) == expected, "Server settings changed")
-            check_counters(state, after, source)
+            check_counters(state, after, source, prefix, output_size)
             state = after
 
         row = client.measure(url, payload, bool(source), validate, family,
-                             speculative=family != "nano", cache_source=source)
-        require(row["cached_tokens"] == (PREFIX if source else 0), "Unexpected matched prefix")
+                             speculative=family != "nano", cache_source=source, output_size=output_size,
+                             finish_reason="stop" if qwen_program else "length")
+        require(row["cached_tokens"] == (prefix if source else 0), "Unexpected matched prefix")
         row.update(trial=source or "cold", prefill_tokens=COUNT - row["cached_tokens"])
         trials.append(row)
 
@@ -116,11 +133,17 @@ def run(family, url, ssd=False):
         measure("disk")
 
     answers = len({row["output_sha256"] for row in trials})
-    return dict(model=family, context=state["maximum_context_tokens"], kv=state["kv"]["format"],
-                verification=state["verify_rows"] if family != "nano" else "direct",
-                cached_states=state["identity"]["cache"]["cached_states"] if family != "nano" else None,
-                ssd="verified" if ssd else ("unsupported" if family == "nano" else "untested"),
-                distinct_answers=answers, passed=answers == 1, trials=trials)
+    result = dict(model=family, context=state["maximum_context_tokens"], kv=state["kv"]["format"],
+                  verification=state["verify_rows"] if family != "nano" else "direct",
+                  cached_states=state["identity"]["cache"]["cached_states"] if family != "nano" else None,
+                  ssd="verified" if ssd else ("unsupported" if family == "nano" else "untested"),
+                  distinct_answers=answers, passed=answers == 1, trials=trials)
+    if qwen_cold_chunk:
+        reference = QWEN_PROGRAM_SHA256 if qwen_program else QWEN_COLD_SHA256
+        result["reference"] = "qwen4-program" if qwen_program else "qwen4-128"
+        result["cold_reference_match"] = trials[0]["output_sha256"] == reference
+        result["passed"] = answers == 1 and result["cold_reference_match"]
+    return result
 
 
 def main():
@@ -128,9 +151,18 @@ def main():
     parser.add_argument("family", choices=PROMPTS)
     parser.add_argument("--run", required=True, metavar="ORIGIN", help="fresh local test server")
     parser.add_argument("--ssd", action="store_true", help="pause for a server restart and check SSD reuse")
+    parser.add_argument("--qwen-cold-chunk", action="store_true",
+                        help="require Qwen4 full verification, exact states, a 4096-token replay "
+                             "and the original cold answer")
+    parser.add_argument("--qwen-program", action="store_true",
+                        help="use the Qwen4 cold chunk checks and compare the complete program "
+                             "against the reviewed reference instead of timing 128 output tokens")
     args = parser.parse_args()
-    result = run(args.family, args.run, args.ssd)
+    result = run(args.family, args.run, args.ssd, qwen_cold_chunk=args.qwen_cold_chunk,
+                 qwen_program=args.qwen_program)
     print(json.dumps(result), flush=True)
+    if args.qwen_cold_chunk or args.qwen_program:
+        require(result["cold_reference_match"], "Qwen4 cold completion differs from the original cold answer")
     require(result["passed"], "Cached completion differs from cold completion")
 
 

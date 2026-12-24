@@ -322,6 +322,23 @@ size_t Cache::extendMatch(std::vector<uint64_t> &blocks, std::span<const uint32_
   return hashed;
 }
 
+// A longer or sampled request may have published a closer state in the
+// middle of a chunk. Admission and restoration must choose the same eligible
+// state, including after eviction, disk adoption or a failed restore.
+std::span<const uint64_t> Cache::replayBlocks(
+    std::span<const uint64_t> blocks, PromptIdentity identity) const {
+  if (!identity.replayChunk)
+    return blocks;
+  const size_t stride = identity.replayChunk / KvCache::pageTokens;
+  if (!stride || identity.replayChunk % KvCache::pageTokens)
+    throw std::logic_error("invalid replay chunk");
+  size_t depth = std::min<size_t>(blocks.size(), identity.replayThrough / KvCache::pageTokens);
+  depth -= depth % stride;
+  while (depth && !states_.contains(blocks[depth - 1]))
+    depth -= stride;
+  return blocks.first(depth);
+}
+
 uint32_t Cache::stateTokens(std::span<const uint64_t> blocks) const {
   for (size_t i = blocks.size(); i > 0; --i) {
     if (states_.contains(blocks[i - 1]))
@@ -346,7 +363,7 @@ CacheProbe Cache::probe(std::span<const uint32_t> prompt, PromptIdentity identit
   result.owner_ = this;
   result.kvGeneration_ = kv_.generation();
   lookup_.probeHashedBlocks += extendMatch(result.blocks_, prompt, identity);
-  result.cachedTokens_ = stateTokens(result.blocks_);
+  result.cachedTokens_ = stateTokens(replayBlocks(result.blocks_, identity));
   return result;
 }
 
@@ -361,7 +378,7 @@ void Cache::refresh(CacheProbe &probe, std::span<const uint32_t> prompt,
     probe.kvGeneration_ = kv_.generation();
   }
   // States come and go without a change of the KV graph.
-  probe.cachedTokens_ = stateTokens(probe.blocks_);
+  probe.cachedTokens_ = stateTokens(replayBlocks(probe.blocks_, identity));
 }
 
 CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
@@ -376,6 +393,7 @@ CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
     extendMatch(fallback, prompt, identity);
     blocks = fallback;
   }
+  blocks = replayBlocks(blocks, identity);
   if (!blocks.empty()) {
     kv_.touch(blocks.back());
     // A chain with a disk suffix keeps its resident boundary as warm as its

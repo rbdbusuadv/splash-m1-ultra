@@ -50,9 +50,8 @@ inline constexpr uint32_t kProjectedOutputTokens = 4096;
 // vocabulary or its governor, which the bootstrap sets from the model, its
 // memory plan and the governor (connectToGovernor).
 struct EngineConfig final {
-  // Optional single-lane Qwen4 experiment. Match the command boundary and
-  // draft window a later restore of this prompt will use.
-  bool alignReplayTail = false;
+  // For greedy Qwen4 replay, reproduce the last cold prefill command.
+  bool replayColdChunk = false;
   uint32_t maxContext = 0;
   uint32_t vocabularySize = 0;
   // Patches per image the server's --max-image-pixels allows; zero rejects
@@ -484,6 +483,8 @@ private:
     uint64_t admission = 0;
     std::optional<uint32_t> lane;
     uint32_t promptTokens = 0;
+    // A greedy text request's additional, chunk-aligned replay point.
+    std::optional<uint32_t> coldReplayPoint;
     uint32_t reportedPromptTokens = 0;
     uint32_t replayTokens = 0;
     uint32_t replayCountEnd = 0;  // the deepest completedTokens at any suspension; replay rows below it count
@@ -863,6 +864,7 @@ private:
   // there is a checkpoint.
   [[nodiscard]] static uint32_t
   replayStateBoundary(const Request &request) noexcept;
+  [[nodiscard]] static PromptIdentity lookupIdentity(const Request &active) noexcept;
   // replayStateBoundary while the lane replays only its prompt.
   [[nodiscard]] static uint32_t
   promptReplayBoundary(const Request &request) noexcept;

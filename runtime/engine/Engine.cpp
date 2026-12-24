@@ -161,6 +161,16 @@ void Engine::submit(EngineRequest value) {
   requestState.replayTokens = requestState.promptTokens;
   requestState.outputLimit = value.maxNewTokens;
   requestState.request = std::move(value);
+  if (config_.replayColdChunk && requestState.request.sampling.temperature == 0 &&
+      requestState.request.images.empty() && requestState.request.scoreTokens.empty()) {
+    // Keep the original final state capture intact: its position also
+    // determines which draft rows and which GDN scan ranges cold prefill uses.
+    // Restore before it by a full draft window, on a natural command boundary.
+    constexpr uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
+    constexpr uint32_t window = model::ExecutionLimits::draftContextTokens;
+    const uint32_t last = promptReplayBoundary(requestState);
+    requestState.coldReplayPoint = last > window ? (last - window) / chunk * chunk : 0;
+  }
   Request &stored =
       requests_.emplace(id, std::move(requestState)).first->second;
   scheduler_.submit({.id = id, .priority = stored.request.priority, .prefillTokens = stored.promptTokens});
@@ -763,9 +773,9 @@ bool Engine::admitQueued(double now) {
   // date, or as its last probe found for a start this pass does not try.
   const auto cachedTokens = [&](Request &active, bool refresh) -> uint32_t {
     if (!active.admissionProbe)
-      active.admissionProbe = cache_.probe(active.exactTokens, promptIdentity(active.request));
+      active.admissionProbe = cache_.probe(active.exactTokens, lookupIdentity(active));
     else if (refresh)
-      cache_.refresh(*active.admissionProbe, active.exactTokens, promptIdentity(active.request));
+      cache_.refresh(*active.admissionProbe, active.exactTokens, lookupIdentity(active));
     return active.admissionProbe->cachedTokens();
   };
   // A request starts only in a free lane. While every lane is resident,
@@ -974,6 +984,16 @@ uint32_t Engine::replayStateBoundary(const Request &active) noexcept {
   return (active.replayTokens - 1) / KvCache::pageTokens * KvCache::pageTokens;
 }
 
+PromptIdentity Engine::lookupIdentity(const Request &active) noexcept {
+  PromptIdentity identity = promptIdentity(active.request);
+  // Recovering a lane's own progress is distinct from a fresh prompt hit.
+  if (active.coldReplayPoint && !active.replayCountEnd && active.replayTokens == active.promptTokens) {
+    identity.replayChunk = model::ExecutionLimits::prefillTokenBudget;
+    identity.replayThrough = *active.coldReplayPoint;
+  }
+  return identity;
+}
+
 uint32_t Engine::promptReplayBoundary(const Request &active) noexcept {
   const uint32_t tail = std::max(active.request.generationPromptTokens, uint32_t{1});
   return (active.promptTokens - tail) / KvCache::pageTokens * KvCache::pageTokens;
@@ -1076,12 +1096,12 @@ bool Engine::admit(Request &active, double now) {
   const bool resuming = scheduler_.suspended(active.request.id);
   ModelRequest modelRequest = active.request.modelView();
   modelRequest.prompt = active.exactTokens;
-  CacheLookup lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
+  CacheLookup lookup = cache_.lookup(modelRequest.prompt, lookupIdentity(active),
                                      active.admissionProbe ? &*active.admissionProbe : nullptr);
   // A start earlier in this pass may have reclaimed a probed state.
   // Count only the chain this lookup still restores when pricing the lane.
   if (active.admissionProbe && active.admissionProbe->cachedTokens() != lookup.resumeBoundary())
-    cache_.refresh(*active.admissionProbe, modelRequest.prompt, promptIdentity(active.request));
+    cache_.refresh(*active.admissionProbe, modelRequest.prompt, lookupIdentity(active));
   // Only unstarted requests wait for a resident producer. Recheck planned
   // boundaries each step so producer loss leaves no stale dependency or lease.
   if (!resuming && pendingSharedPrefill(active, lookup.resumeBoundary())) {
@@ -1183,7 +1203,7 @@ bool Engine::admit(Request &active, double now) {
   active.lane = *state.admission.lane;
   active.admission = ++admissions_;
   if (droppedLease)
-    lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request));
+    lookup = cache_.lookup(modelRequest.prompt, lookupIdentity(active));
   // The commitment covers the chain it restores too, once the lookup is
   // final, beside the copies on it the quota counts once the start holds
   // them. Writes a reclaim started may have taken the quota admitSpill
@@ -1415,6 +1435,8 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
            stateBoundary, latestReplayBoundary, config_.prefillCheckpointTokens)) {
     addStateBoundary(active, stateBoundary, checkpoint, true, true);
   }
+  if (active.coldReplayPoint)
+    addStateBoundary(active, stateBoundary, *active.coldReplayPoint, false, true);
   if (junctionBoundary >= stateBoundary + kMinimumJunctionGain)
     addStateBoundary(active, stateBoundary, junctionBoundary, false, true);
   // The head's end, so that the next conversation sharing the head resumes there on first use. An ordinary state,
@@ -1846,26 +1868,11 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
   // a state boundary whose capture is refused, ends there: it is planned
   // again with its rows up to it, which the others may fill. The first is
   // known before any state's buffers are taken.
-  const auto alignedBoundary = [&](const Request &active) -> uint32_t {
-    if (!config_.alignReplayTail || !prefill || plan.items.size() != 1 ||
-        active.request.sampling.temperature != 0 || !active.request.images.empty() ||
-        !active.request.scoreTokens.empty() || active.replayTokens != active.promptTokens)
-      return 0;
-    return promptReplayBoundary(active);
-  };
   bool cut = false;
   for (size_t index = 0; prefill && index < plan.items.size(); ++index) {
     const BatchItem &item = plan.items[index];
     Request &active = request(item.requestId);
-    uint32_t end = awaitedBoundary(active, item.promptOffset + item.tokenCount);
-    // Isolate the final suffix once. Do not count this planned boundary as
-    // a capture lost to resource pressure.
-    const uint32_t boundary = alignedBoundary(active);
-    if (item.promptOffset < boundary && boundary < end) {
-      active.rowCap = boundary - item.promptOffset;
-      cut = true;
-      continue;
-    }
+    const uint32_t end = awaitedBoundary(active, item.promptOffset + item.tokenCount);
     if (end != item.promptOffset + item.tokenCount) {
       active.rowCap = end - item.promptOffset;
       ++counters_.captureCuts;
@@ -1927,9 +1934,6 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
           std::span<const uint32_t>(active.exactTokens)
               .subspan(scheduled.promptOffset, scheduled.tokenCount);
     item.stateCaptures = std::move(states[index]);
-    const uint32_t boundary = alignedBoundary(active);
-    item.rebuildDraftOnCommit = boundary && item.logicalPosition + item.tokenCount == boundary &&
-                               !item.stateCaptures.empty() && item.stateCaptures.back().tokens == boundary;
     items.push_back(std::move(item));
   }
   return Prepared::Runnable;
