@@ -2,6 +2,19 @@
 
 A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/splash) of [Inco’s Splash](https://github.com/incoai/splash), based on [PR #186](https://github.com/paperniuk/splash/pull/186). The results below come from an Apple M1 Ultra with 48 GPU cores and 64 GiB of unified memory.
 
+## Qwen4 prefill on the M1 Ultra at 128K
+
+Qwen4-35B-A3B Unbound oQ45 averaged **1,421.08 tokens/s** over two cold runs. The 48-core M1 Ultra with 64 GiB of unified memory processed 131,072 uncached tokens in **92.23 seconds** on average. A separate confirmation reached 1,422.90 tokens/s.
+
+| Change | Before (tok/s) | After (tok/s) | Prefill gain | Time saved per prompt |
+|---|---:|---:|---:|---:|
+| Reuse unpacked AF8G64 weights across tiles | 1,317.51 | 1,400.02 | **+6.26%** | 5.86 s |
+| Process two Gated DeltaNet state rows per lane | 1,398.79 | 1,421.08 | **+1.59%** | 1.47 s |
+
+Each row uses its own matched controls. The second comparison kept AF8G64 preparation enabled on both builds. **All 48 answers** matched the 128-token reference byte for byte across cold requests, RAM hits and SSD restores. Peak engine memory held at 26.51 GiB. Generation speed varied across runs.
+
+[Measured source on `qwen4-prefill`](https://github.com/rbdbusuadv/splash-m1-ultra/tree/qwen4-prefill) · [Method and reproduction steps](docs/qwen4-prefill-128k.md) · [Per-request CSV](docs/qwen4-prefill-128k.csv)
+
 ## Performance enhancements
 
 ### 128K context
@@ -10,7 +23,7 @@ A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/spla
 
 Wall time includes the request and response, excluding model load and warm-up. Compare builds within each model. The tokenisers fit different amounts of source text into the same token budget.
 
-### Qwen4 replay preserving the cold answer
+### Earlier Qwen4 cold replay comparison
 
 The [opt-in review build](docs/qwen4-preserve-cold.md) reproduced the original 128-token answer on the cold request, all four RAM hits and the SSD restore. It keeps the original cold batch shape and recomputes the last 4,096 tokens on replay. Cold wall time was **100.69 s**. Median RAM replay increased from **1.11 s to 4.37 s** and SSD restore from **1.35 s to 4.70 s**. The earlier alignment experiment consistently reproduced a program that failed its own test.
 
@@ -93,7 +106,7 @@ The following measurements used the earlier, model-specific builds.
 | Muse Glimmer 1.5 30B Q4_K | **Splash M1 (Muse v6)** | 1 | **217.56** | **55.86** | **604.79 s** | 19.40 GiB |
 | Mistral 5 Nano 95B-A7B Unbound MXFP4_MOE | **Splash M1 (Nano)** | 1 | **763.81** | **45.28** | **174.48 s** | 50.47 GiB |
 
-**[Qwen4 at 128K](docs/m1-ultra.md)** finished 10.17 seconds sooner. Median prefill improved 10.06% and generation improved 17.02%. Time to first token fell from 109.45 to 99.44 seconds. Peak engine memory rose by 0.58 GiB. The second pair reversed the run order. All four answers matched byte for byte.
+**[Qwen4 at 128K](docs/m1-ultra.md)** finished 10.17 seconds sooner. In that four-run comparison, median prefill improved 10.06% and generation improved 17.02%. Later runs showed more variation in generation speed. Time to first token fell from 109.45 to 99.44 seconds. Peak engine memory rose by 0.58 GiB. The second pair reversed the run order. All four answers matched byte for byte.
 
 **[Muse Glimmer 1.5 at 128K](docs/muse-1.5.md)** finished 6 minutes 23 seconds sooner. Prefill throughput rose 62.64%. Each engine ran once. Splash used BF16 KV with DFlash and llama.cpp used F16 KV without DFlash. These measurements compare the complete configurations.
 
@@ -120,7 +133,7 @@ python3 dev/benchmarks/nano_station.py
 
 ### Build and branches
 
-The `m1-ultra` branch carries the measured Qwen4 build. The `benchmarks/muse-1.5` branch preserves the Muse v6 source. Review branches hold experiments until their correctness and performance are established. The original `m1` branch preserves the source port at fork creation.
+The [`qwen4-prefill` branch](https://github.com/rbdbusuadv/splash-m1-ultra/tree/qwen4-prefill) carries the qualified AF8G64 and two-row GDN changes. The default `m1-ultra` branch retains the earlier Qwen4 runtime. The `benchmarks/muse-1.5` branch preserves the Muse v6 source. Review branches hold experiments until their correctness and performance are established. The original `m1` branch preserves the source port at fork creation.
 
 Check the [source requirements](docs/README.md), then run `make -j4 all` from the repository root to build the native engine and Metal libraries. The packages and installer links in the inherited documentation below belong to their respective upstream projects. They do not install this branch's custom kernels.
 
