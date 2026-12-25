@@ -241,7 +241,7 @@ kernel void gguf_q4k_activations(device const bfloat *src [[buffer(0)]], device 
   }
 }
 
-// Expand one 64-column tile of a 32-input Q4_K or Q8_0 group. Each uint2
+// Expand one 64-column tile of 32 inputs (Q4_K, Q8_0 or AF8G64). Each uint2
 // holds the half2 weights for the same two steps as one activation
 // float4. All row tiles consume these weights before scratch is reused.
 template <class F>
@@ -265,6 +265,7 @@ kernel void gguf_prepare(device uchar *weights [[buffer(0)]], device uchar *meta
 using PrepareGgufTile = void(device uchar *, device uchar *, device uint2 *, constant GgufPrefillParams &, uint2, uint);
 template [[host_name("gguf_q4k_prepare")]] kernel PrepareGgufTile gguf_prepare<FmtQ4K>;
 template [[host_name("gguf_q80_prepare")]] kernel PrepareGgufTile gguf_prepare<FmtQ80>;
+template [[host_name("gguf_af8g64_prepare")]] kernel PrepareGgufTile gguf_prepare<FmtAF8G64>;
 
 template <GgufEpilogue Ep>
 inline void q4k_prepared_tile(device const float4 *input, device const uint2 *weights, device bfloat *output,

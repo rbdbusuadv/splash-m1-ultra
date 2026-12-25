@@ -20,8 +20,8 @@ namespace splash::ops {
 ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations int8Activations)
     : taken_(std::make_shared<Int8PathsTaken>()), linear_(device, int8Activations, StepKind::Prefill, taken_),
       decodeLinear_(device, int8Activations, StepKind::Decode, taken_),
-      draftLinear_(device, Int8Activations::Off, StepKind::Prefill),
-      draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode),
+      draftLinear_(device, Int8Activations::Off, StepKind::Prefill, {}, LinearRole::Draft),
+      draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode, {}, LinearRole::Draft),
       attentionTile_(linear_.calibration().simdgroupMma ? AttentionTile::Register : AttentionTile::Mpp) {}
 
 std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t queryHeads, uint32_t contextTokens,

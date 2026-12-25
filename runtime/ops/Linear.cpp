@@ -246,8 +246,10 @@ LinearPlan LinearPlan::sums() const {
 }
 
 Linear::Linear(const DeviceCapabilities &device, Int8Activations int8Activations, StepKind step,
-               std::shared_ptr<Int8PathsTaken> taken) noexcept
+               std::shared_ptr<Int8PathsTaken> taken, LinearRole role) noexcept
     : calibration_(KernelCalibration::of(device)), int8Activations_(int8Activations), step_(step),
+      prepareAf8g64_(role == LinearRole::Target && step == StepKind::Prefill && device.appleGpuFamily == 7 &&
+                     device.gpuCoreCount == 48),
       taken_(std::move(taken)) {}
 
 LinearPlan Linear::planUnit(LinearWorkload w, uint32_t planOutputs, const UnitFormats &unit,

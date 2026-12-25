@@ -458,6 +458,7 @@ enum class Int8Activations : uint8_t { Off, On };
 // verify blocks of its lanes, which take no int8 prefill path whatever their
 // rows (int8PrefillPaths, KernelSelection.cpp).
 enum class StepKind : uint8_t { Prefill, Decode };
+enum class LinearRole : uint8_t { Target, Draft };
 
 // What selection reads of a unit's formats (KernelSelection.hpp).
 struct UnitFormats;
@@ -488,7 +489,7 @@ class Linear final {
 public:
   // `taken`, where given, records the int8 paths its plans select.
   explicit Linear(const DeviceCapabilities &device, Int8Activations int8Activations, StepKind step,
-                  std::shared_ptr<Int8PathsTaken> taken = {}) noexcept;
+                  std::shared_ptr<Int8PathsTaken> taken = {}, LinearRole role = LinearRole::Target) noexcept;
   [[nodiscard]] const KernelCalibration &calibration() const noexcept { return calibration_; }
   [[nodiscard]] Int8Activations int8Activations() const noexcept { return int8Activations_; }
 
@@ -623,6 +624,7 @@ private:
   KernelCalibration calibration_;
   Int8Activations int8Activations_;
   StepKind step_;
+  bool prepareAf8g64_;
   std::shared_ptr<Int8PathsTaken> taken_;
 };
 
