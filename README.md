@@ -4,7 +4,9 @@ A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/spla
 
 ## Qwen4 prefill on the M1 Ultra at 128K
 
-Qwen4-35B-A3B Unbound oQ45 averaged **1,421.08 tokens/s** over two cold runs. The 48-core M1 Ultra with 64 GiB of unified memory processed 131,072 uncached tokens in **92.23 seconds** on average. A separate confirmation reached 1,422.90 tokens/s.
+As of 25 December 2026, this fork delivered the [**fastest publicly documented full 128K cold prefill we found**](docs/qwen4-prefill-128k.md#public-comparison) for Qwen4-35B-A3B on an Apple M1 Ultra with 48 GPU cores and 64 GB of unified memory.
+
+Qwen4-35B-A3B Unbound oQ45 averaged **1,421.08 input tokens/s** over two cold runs, processing 131,072 uncached tokens in **92.23 seconds** on average. A separate cold confirmation reached 1,422.90 tokens/s.
 
 | Change | Before (tok/s) | After (tok/s) | Prefill gain | Time saved per prompt |
 |---|---:|---:|---:|---:|
