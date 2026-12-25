@@ -44,3 +44,47 @@ AF8G64 prepared paths. It leaves Q4_K, split-K and decode unchanged.
 Keep model settings identical. Use fresh processes and private cache
 directories for each arm. Compare cold, RAM and restarted disk replay
 using `dev/benchmarks/replay_128k.py`.
+
+## All target layers and teacher logits
+
+Use a new directory for the all-layer weights. The exporter checks the
+eligible segments against the model index. This mode needs only the
+Unbound assembly. It covers all 40 target layers and the final mixer.
+
+```sh
+make -j4 build/engine-tests/gguf-prepared-projection build/engine-tests/teacher-logits build/host-step.metallib
+python3 dev/tests/engine/export_prepared_weights.py --all-layers "$ASSEMBLY" "$PRIVATE/all"
+build/engine-tests/gguf-prepared-projection build/splash.metallib all-layers "$PRIVATE/all"
+```
+
+For each teacher input set `NAME` to a unique input name, `END` to the
+window endpoint and `IDS` to a
+little-endian uint32 file with exactly `END + 1` token IDs. Keep the first
+131,072 station IDs unchanged. Append token 464 from the reference program
+as the final label. A window of `131072:64` prefills 131,008 tokens and
+scores 65 rows, including the next-token prediction after the full prompt.
+Use a fresh private output directory for each input.
+
+```sh
+set -eu
+mkdir "$PRIVATE/$END-$NAME"
+out="$PRIVATE/$END-$NAME"
+for arm in A1 A2 B; do
+  flag=1
+  if [ "$arm" = B ]; then flag=0; fi
+  SPLASH_FORCE_ORDINARY_PREFILL=$flag build/engine-tests/teacher-logits \
+    build/splash.metallib "$ASSEMBLY" "$IDS" "$out/teacher" --window "$END:64" \
+    --weights original --kv-format nvfp4 --state-format fp32 --activations bf16 \
+    --expert-memory off --trace-af8g64 yes > "$out/$arm.log"
+  mv "$out/teacher-$END.f32" "$out/$arm.f32"
+  grep -E '^(trace|window) ' "$out/$arm.log"
+  if [ "$arm" != A1 ]; then cmp "$out/A1.f32" "$out/$arm.f32"; fi
+done
+```
+
+Check that the controls report zero
+`gguf_af8g64_prepare` dispatches. For this assembly and full eligible tiles,
+expect 211 per chunk in B. Check the reduction in ordinary dispatches
+matches that count. The trace counts submissions during prefill only.
+If the two controls disagree, investigate repeatability before interpreting
+B. Any changed logit bit with matching controls fails the test.

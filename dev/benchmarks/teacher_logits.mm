@@ -4,11 +4,13 @@
 //   teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS [--window END:ROWS...]
 //                  [--kv-format int8|bf16|nvfp4|fp8-full] [--state-format fp32|bf16] [--activations auto|bf16]
 //                  [--weights original|auto] [--expert-memory auto|off|SIZE] [--ple-memory auto|off|SIZE]
-//                  [--captures yes]
+//                  [--captures yes] [--trace-af8g64 yes]
 //                  [--draft yes] [--captured-rows FILE]
 //
 // TOKENS holds little-endian uint32 token ids, read as they are: no BOS, no
-// chat template. --expert-memory and --ple-memory hold a MoE target's
+// chat template. --trace-af8g64 yes counts the AF8G64 preparation and plain
+// MMA dispatches submitted during each window's prefill, without splitting
+// commands for per-dispatch timing. --expert-memory and --ple-memory hold a MoE target's
 // routed experts and a PLE table as splash serve's do
 // (tools/LoadOptions.hpp): auto, the default, as serve's memory plan holds
 // them on this Mac (tools::planStreamedParts), off whole, a SIZE through a
@@ -47,6 +49,7 @@
 
 #include "engine/MemoryGovernor.hpp"
 #include "engine/Types.hpp"
+#include "metal/BackendInstrumentation.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/Bfloat16.hpp"
 #include "model/ModelFactory.hpp"
@@ -187,7 +190,8 @@ void writeDraftLattice(const model::Runtime &executor, const std::string &path, 
 // One window on state lane 0, which the request leaves free.
 void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Window window, uint64_t id,
                std::span<const uint32_t> pages, std::span<const std::vector<uint32_t>> windowTables,
-               uint32_t vocabulary, const std::string &output, uint32_t captureWidth, bool draft) {
+               uint32_t vocabulary, const std::string &output, uint32_t captureWidth, bool draft,
+               metal::MetalBackend *trace) {
   const uint32_t start = window.end - window.rows;
   const std::span<const uint32_t> prompt = tokens.first(start);
   const std::span<const uint32_t> forced = tokens.subspan(start, window.rows + 1);
@@ -207,6 +211,8 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
   WindowLogits logits(window.rows + 1, vocabulary);
   const auto started = std::chrono::steady_clock::now();
   const uint32_t chunk = executor.commandLimits().commandRows;
+  uint32_t chunks = 0, prepared = 0, ordinary = 0;
+  if (trace) metal::BackendInstrumentation::captureCommands(*trace, true);
   for (uint32_t offset = 0; offset < start;) {
     const uint32_t count = std::min(chunk, start - offset);
     BatchPlan plan{.kind = WorkKind::Prefill, .items = {{id, count, offset}}, .decodeStage = DecodeStage::Regular};
@@ -216,9 +222,25 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
     const std::vector<ModelStepResult> results = executor.prefill(plan, std::span(&item, 1));
     require(results.size() == 1 && results[0].failure.empty() && results[0].consumedPromptTokens == count,
             "prefill failed: " + (results.empty() ? std::string("no result") : results[0].failure));
+    if (trace) {
+      // Drain after each completed prefill so no captured buffers span chunks.
+      const auto commands = metal::BackendInstrumentation::takeCapturedCommands(*trace);
+      require(!commands.empty(), "missing prefill dispatch trace");
+      ++chunks;
+      for (const auto &command : commands)
+        for (const auto &dispatch : command.dispatches) {
+          prepared += dispatch.pipelineName == "gguf_af8g64_prepare";
+          ordinary += dispatch.pipelineName == "gguf_prefill_mma_af8g64_a";
+        }
+    }
     offset += count;
     if (offset == start)
       require(results[0].firstToken == forced[0], "the prefill did not select the first forced id");
+  }
+  if (trace) {
+    metal::BackendInstrumentation::captureCommands(*trace, false);
+    std::printf("trace end=%u prefill=%u chunks=%u gguf_af8g64_prepare=%u gguf_prefill_mma_af8g64_a=%u\n",
+                window.end, start, chunks, prepared, ordinary);
   }
   if (captureWidth) {
     require(start <= chunk, "--captures takes a window whose prefill is one command");
@@ -278,12 +300,12 @@ int main(int argc, char **argv) {
                      "[--window END:ROWS...] [--kv-format int8|bf16|nvfp4|fp8-full] [--state-format fp32|bf16] "
                      "[--activations auto|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
                      "[--ple-memory auto|off|SIZE] "
-                     "[--captures yes] "
+                     "[--captures yes] [--trace-af8g64 yes] "
                      "[--draft yes] [--captured-rows FILE]\n";
         return 2;
       }
       std::vector<Window> windows;
-      bool captures = false, draft = false;
+      bool captures = false, draft = false, traceAf8g64 = false;
       std::string capturedRows;
       std::optional<ops::Int8Activations> int8Activations;
       kv::Format format = kv::Format::Int8;
@@ -299,6 +321,10 @@ int main(int argc, char **argv) {
           windows.push_back(parseWindow(value));
         else if (option == "--captured-rows")
           capturedRows = value;
+        else if (option == "--trace-af8g64") {
+          if (value != "yes") throw std::invalid_argument("--trace-af8g64 takes yes");
+          traceAf8g64 = true;
+        }
         else if (option == "--captures" || option == "--draft") {
           if (value != "yes")
             throw std::invalid_argument(std::string(option) + " takes yes");
@@ -404,7 +430,7 @@ int main(int argc, char **argv) {
       model::RuntimeInstrumentation::replaceCapturedRows(executor, replacedRows);
       for (size_t index = 0; index < windows.size(); ++index)
         runWindow(executor, tokens, windows[index], index + 1, pageTable, windowTables, vocabulary, argv[4],
-                  captures ? rowWidth : 0, draft);
+                  captures ? rowWidth : 0, draft, traceAf8g64 ? &backend : nullptr);
       return 0;
     } catch (const std::exception &error) {
       std::cerr << "teacher-logits: " << error.what() << '\n';

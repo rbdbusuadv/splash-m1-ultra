@@ -45,7 +45,8 @@ MetalBuffer upload(MetalBackend &backend, const std::vector<uint8_t> &src) {
   return buf;
 }
 
-Projection weights(MetalBackend &backend, const Shape &shape, Fmt f, const std::string &dir) {
+Projection weights(MetalBackend &backend, const Shape &shape, Fmt f, const std::string &dir,
+                   const std::string &prefix = {}) {
   BlockWeights blocks;
   uint32_t offset = 0;
   std::mt19937 rng(981);
@@ -66,7 +67,8 @@ Projection weights(MetalBackend &backend, const Shape &shape, Fmt f, const std::
         }
       }
     } else {
-      const std::string name = std::string(fmtName(f)) + "-" + shape.name + "-" + std::to_string(offset) + ".bin";
+      const std::string name =
+          std::string(fmtName(f)) + "-" + prefix + shape.name + "-" + std::to_string(offset) + ".bin";
       std::ifstream file(dir + "/" + name, std::ios::binary);
       native.resize(size_t(width) * rowBytes(f, shape.k));
       if (!file.read(reinterpret_cast<char *>(native.data()), native.size()) || file.peek() != EOF)
@@ -273,12 +275,52 @@ void run(MetalBackend &backend, const Linear &linear, const Shape &shape, const 
   }
 }
 
+// Compare real target segments one projection at a time. All checks use the
+// same production stride and offsets as the smaller "check" suite, including
+// the isolated passes, one-byte-short scratch fallbacks and poisoned guards.
+void allLayers(MetalBackend &backend, const Linear &linear, const std::string &dir) {
+  uint32_t projections = 0, segments = 0;
+  uint64_t compared = 0;
+  const auto check = [&](const std::string &prefix, const Shape &shape) {
+    @autoreleasepool {
+      std::printf("af8g64 real %s%s K%u stride%u ", prefix.c_str(), shape.name, shape.k, shape.stride);
+      std::fflush(stdout);
+      const auto projection = weights(backend, shape, fmtNamed("af8g64"), dir, prefix);
+      for (const uint32_t rows : {1024, 2048, 4096}) {
+        @autoreleasepool {
+          std::printf("R%u ", rows);
+          std::fflush(stdout);
+          run(backend, linear, shape, projection, rows, false);
+          for (const auto &segment : projection.blocks().segments) compared += uint64_t{rows} * segment.outputSize;
+        }
+      }
+      ++projections;
+      segments += projection.blocks().segments.size();
+      std::printf("PASS segments=%zu mismatches=0\n", projection.blocks().segments.size());
+    }
+  };
+  const auto &[gdn, attention, output, up] = shapes;
+  for (uint32_t layer = 0; layer < 40; ++layer) {
+    const std::string prefix = "layer-" + std::to_string(layer) + "-";
+    check(prefix, layer % 4 == 3 ? attention : gdn);
+    check(prefix, output);
+    check(prefix + "attn-", up);
+    check(prefix + "mlp-", up);
+  }
+  check("final-", up);
+  if (projections != 161 || segments != 211) throw std::runtime_error("incomplete AF8G64 layer coverage");
+  std::printf("PASS AF8G64 all-layers layers=40 final=1 projections=%u segments=%u rows=1024,2048,4096 "
+              "BF16_outputs=%llu mismatches=0\n",
+              projections, segments, static_cast<unsigned long long>(compared));
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   @autoreleasepool {
-    if (argc != 4 || (std::string(argv[2]) != "check" && std::string(argv[2]) != "time") || !*argv[3]) {
-      std::fprintf(stderr, "usage: gguf-prepared-projection-test <metallib> check|time <native-weights-dir>\n");
+    const std::string mode = argc == 4 ? argv[2] : "";
+    if (argc != 4 || (mode != "check" && mode != "time" && mode != "all-layers") || !*argv[3]) {
+      std::fprintf(stderr, "usage: gguf-prepared-projection <metallib> check|time|all-layers <native-weights-dir>\n");
       return 2;
     }
     try {
@@ -286,10 +328,14 @@ int main(int argc, char **argv) {
       const auto &device = backend.capabilities();
       if (device.appleGpuFamily != 7 || device.gpuCoreCount != 48)
         throw std::runtime_error("requires a 48-core Apple7 GPU");
-      const bool timing = std::string(argv[2]) == "time";
+      const bool timing = mode == "time";
       const Linear linear(device, Int8Activations::Off, StepKind::Prefill);
       std::printf("%s %u cores %s, ordinary/prepare/activation/multiply dispatch names asserted\n",
                   device.deviceName.c_str(), device.gpuCoreCount, argv[2]);
+      if (mode == "all-layers") {
+        allLayers(backend, linear, argv[3]);
+        return 0;
+      }
       for (const Fmt f : {fmtNamed("af8g64"), Q80}) {
         for (const bool real : {false, true}) {
           if (timing && (f == Q80 || !real)) continue;
