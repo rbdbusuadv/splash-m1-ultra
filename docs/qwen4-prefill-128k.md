@@ -4,6 +4,17 @@ The [qualified source](https://github.com/rbdbusuadv/splash-m1-ultra/tree/e63db2
 
 [Per-request measurements](qwen4-prefill-128k.csv) · [Station prompt generator](../dev/benchmarks/qwen4_128k.py) · [Reproduce the comparison](#reproduce-the-comparison)
 
+## Public comparison
+
+As of 25 December 2026, this fork delivered the **fastest publicly documented full 128K cold prefill we found** for Qwen4-35B-A3B on an Apple M1 Ultra with 48 GPU cores and 64 GB of unified memory. We compared single requests that processed all 131,072 input tokens from scratch. We excluded shorter prompts, cached extensions and results that reported only the configured context limit.
+
+| Qwen4-35B-A3B configuration | Input tokens/s | Prompt |
+|---|---:|---|
+| [Splash Unbound oQ45](qwen4-prefill-128k.csv), mean of two cold runs | **1,421.08** | Station report |
+| [oMLX oQ4e FP16 MTP](https://omlx.ai/benchmarks/performance/dw5cgk6p), SpecPrefill off | 1,207 | Python code |
+
+The [oMLX result with SpecPrefill enabled](https://omlx.ai/benchmarks/performance/zo1ppblh) reached 1,212 input tokens/s. We list it separately because it used selective prefill. The prompts and quantisations differed across engines, so these public results cannot isolate the effect of the engine alone. The matched tests below measure the two changes in this fork.
+
 ## Two changes, measured separately
 
 **AF8G64 weight preparation.** The [projection change](https://github.com/rbdbusuadv/splash-m1-ultra/commit/98707720ff1615f48bc1dc6648623c3436cb2c45) unpacks each eligible weight segment once per chunk. The 64-row tiles reuse it from existing scratch. The path covers GDN inputs, attention inputs, their output projections and the hyper-connection up projection. It requires a 48-core Apple7 GPU, target prefill, matching dimensions and offsets, and complete tiles. It leaves the draft and decode selectors unchanged.
