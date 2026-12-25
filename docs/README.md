@@ -17,6 +17,7 @@ These documents run from using Splash to working on it:
 - [Package](package.md): the release archive and bottle, the desktop app, its
   updates and releases, and private test releases.
 - [Performance](performance.md): measurements and how they were made.
+- [M1 Ultra vs M1 Max at 128K](m1-studio-128k.md) compares prompt processing, generation, first-token latency and cache reuse on two Mac Studios.
 - [Quants](quants.md): choosing a quant by memory, closeness to bf16 and
   speed, with measurements per model.
 

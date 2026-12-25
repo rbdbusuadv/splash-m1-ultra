@@ -1,10 +1,33 @@
 # Splash for M1 Ultra
 
-A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/splash) of [Inco’s Splash](https://github.com/incoai/splash), based on [PR #186](https://github.com/paperniuk/splash/pull/186). The results below come from an Apple M1 Ultra with 48 GPU cores and 64 GiB of unified memory.
+A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/splash) of [Inco’s Splash](https://github.com/incoai/splash), based on [PR #186](https://github.com/paperniuk/splash/pull/186). The benchmarks below compare two Mac Studio configurations, followed by the original M1 Ultra tuning results.
+
+## M1 Ultra vs M1 Max at 128K
+
+Each cold run used **131,072 uncached input tokens** and **128 greedy output tokens**. The prompt for each model was identical across Macs. Prefill measures prompt processing and decode measures generation, both in tokens per second. **TTFT** is time to first token, excluding model loading.
+
+| Model | Ultra prefill | Max prefill | Ultra decode | Max decode | Ultra TTFT | Max TTFT |
+|---|---:|---:|---:|---:|---:|---:|
+| **Qwen4 35B** oQ45 | 1,315.98 | 660.41 | 122.84 | 43.18 | 99.60 s | 198.47 s |
+| **Muse 30B** Q4_K_S v6 | 215.95 | 85.62 | 50.35 | 28.65 | 606.95 s | 1,530.94 s |
+| **Nano 95B** MXFP4_MOE | 763.79 | — | 45.07 | — | 171.61 s | — |
+
+The Ultra processed the Qwen4 prompt **1.99×** as fast as the Max and the Muse prompt **2.52×** as fast. Muse returned identical text on both Macs. Qwen4 was consistent on each Mac but produced different text across the two, which can affect speculative decoding speed.
+
+| [Mac Studio (2022)](https://support.apple.com/en-us/111900) | CPU cores | GPU cores | Unified memory | Rated bandwidth |
+|---|---:|---:|---:|---:|
+| **M1 Ultra** | 20 | 48 | 64 GiB | 800 GB/s |
+| **M1 Max** | 10 | 24 | 32 GiB | 400 GB/s |
+
+**Nano did not fit on the 32 GiB Max.** The engine still required 50,663 MiB with a 4K context. Muse used a 256K limit on the Max and 512K on the Ultra. Both processed the full 128K prompt.
+
+[Cold and cached results, builds and test conditions](docs/m1-studio-128k.md) · [View the measurements (CSV)](docs/m1-studio-128k.csv)
 
 ## Performance enhancements
 
 ### 128K context
+
+These earlier M1 Ultra tests compare software builds. They use different Qwen4 settings and a different Muse checkpoint from the [two-Mac comparison](#m1-ultra-vs-m1-max-at-128k).
 
 **128K is the publication standard for this fork.** Each benchmark uses **131,072 uncached input tokens** and **128 greedy output tokens**. We use shorter prompts locally to screen patches. To qualify as an optimisation, a patch must show a repeatable gain at 128K with the same model and settings.
 
@@ -26,7 +49,7 @@ Wall time includes the request and response, excluding model load and warm-up. C
 
 ### Cache consistency standard for all three models
 
-Run the [128K replay check](docs/replay-128k.md) alongside cold benchmarks. Each model must reproduce its cold completion byte for byte on four RAM hits. Qwen4 and Muse must also match after a verified SSD restore. Nano supports RAM replay only. Every hit must reuse 131,040 tokens and prefill the final 32.
+Run the [128K replay check](docs/replay-128k.md) alongside cold benchmarks. Each model must reproduce its cold completion byte for byte on four RAM hits. Qwen4 and Muse must also match after a verified SSD restore. Nano supports RAM replay only. The standard test requires each hit to reuse 131,040 tokens and prefill the final 32. The [Qwen4 cold replay build in the two-Mac comparison](docs/m1-studio-128k.md#cached-requests) tests a different policy that recomputes the last 4,096 tokens.
 
 **[128K results with the Qwen4 patch](docs/replay-128k-results.md)** on the unified review build showed cold wall times within 0.4% of the previous unified benchmark. Qwen4 matched its cold answer on 10 of 10 replays and Nano on 4 of 4. Muse Glimmer 1.5 Q4_K matched on 0 of 5. The same discrepancy occurred on the unpatched build. All five Muse replays agreed with one another on both builds.
 
