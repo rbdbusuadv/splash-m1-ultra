@@ -12,7 +12,6 @@
 namespace splash::model {
 namespace {
 
-constexpr uint32_t kRows = NemoChonkModel::defaultChunkRows;
 constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35, kText = 1000;
 
 class Step final : public ModelBatchTicket {
@@ -253,7 +252,7 @@ void ResidentDecoder::clearPages(std::span<const uint32_t> pages) {
 }
 
 CommandLimits ResidentDecoder::commandLimits() const noexcept {
-  return {.commandRows = kRows, .lanes = 1,
+  return {.commandRows = model_.options().maxChunkRows, .lanes = 1,
           .startPrefillAtAlignment = !model_.options().aneMixer && !model_.options().aneFfn};
 }
 

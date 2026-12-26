@@ -1,7 +1,9 @@
-// 48-core M1 Ultra. Run build/engine-tests/nano-q80-prepared build/splash.metallib.
+// 48-core M1 Ultra. Run build/engine-tests/nano-q80-prepared build/splash.metallib [NANO_GGUF_DIR].
 // Compare the actual Nano graph with the ordinary executor, including short
 // prompts, the opening tile, partial last chunks, and a one-byte-short arena.
 #include "GgufFormatReference.hpp"
+#include "model/GgufFile.hpp"
+#include "model/NemoChonk.hpp"
 #include "ops/Linear.hpp"
 
 #include <algorithm>
@@ -9,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -25,12 +28,34 @@ MetalBuffer allocate(MetalBackend &backend, uint64_t bytes) {
   return backend.allocateBuffer(bytes, metal::BufferStorage::Shared, "nano-q80-test");
 }
 
-Projection weights(MetalBackend &backend, uint32_t k, uint32_t n, std::mt19937 &rng) {
+struct Shape {
+  uint32_t k, n;
+  std::vector<const char *> tensors;
+};
+
+Projection weights(MetalBackend &backend, const Shape &shape, std::mt19937 &rng, const model::GgufFile *file) {
   using namespace gguf_reference;
-  auto source = makeNative(Q80, n, k, rng);
-  for (size_t start = 0; start < source.size(); start += kQuantFormats[Q80].block_bytes) {
-    source[start + 2] = 0x80;
-    source[start + 33] = 0x7f;
+  const auto &[k, n, tensors] = shape;
+  std::vector<uint8_t> source;
+  if (file) {
+    // Match NemoChonkModel::loadWeights concatenation order without bringing
+    // the other layers or any routed experts into memory.
+    source.resize(uint64_t{n} * rowBytes(Q80, k));
+    auto remaining = std::span<uint8_t>(source);
+    for (const auto *name : tensors) {
+      const auto &t = file->require(name);
+      if (t.type != model::ggml::kQ8_0 || t.columns() != k || !t.bytes || t.bytes > remaining.size())
+        throw std::runtime_error("unexpected projection tensor " + t.name);
+      file->source(t.file).readData(t.offset, remaining.first(t.bytes));
+      remaining = remaining.subspan(t.bytes);
+    }
+    if (!remaining.empty()) throw std::runtime_error("incomplete projection weights");
+  } else {
+    source = makeNative(Q80, n, k, rng);
+    for (size_t start = 0; start < source.size(); start += kQuantFormats[Q80].block_bytes) {
+      source[start + 2] = 0x80;
+      source[start + 33] = 0x7f;
+    }
   }
   const auto packed = repack(Q80, source, n, k, nullptr);
   const auto upload = [&](const std::vector<uint8_t> &v) {
@@ -80,25 +105,33 @@ Names dispatch(MetalBackend &backend, const Linear &op, const Projection &p, uin
   return names;
 }
 
-void checkShape(MetalBackend &backend, const Linear &original, const Linear &nano, uint32_t k, uint32_t n) {
+size_t checkShape(MetalBackend &backend, const Linear &original, const Linear &nano,
+                  const Shape &shape, const model::GgufFile *file) {
+  const uint32_t k = shape.k, n = shape.n;
   std::mt19937 rng(k * 31 + n);
-  const auto p = weights(backend, k, n, rng);
-  const uint64_t needed = uint64_t{k} * (n * sizeof(uint16_t) + 512 * sizeof(float));
-  const auto size = nano.scratchSize(p.shape(), 512);
-  if (size.partials < needed) throw std::runtime_error("insufficient Nano projection scratch");
-  const auto arena = allocate(backend, size.partials);
-  const auto input = allocate(backend, uint64_t{512} * k * sizeof(uint16_t));
+  const auto p = weights(backend, shape, rng, file);
+  constexpr uint32_t maxRows = 2048;
+  const auto arena = allocate(backend, nano.scratchSize(p.shape(), maxRows).partials);
+  const auto input = allocate(backend, uint64_t{maxRows} * k * sizeof(uint16_t));
   std::uniform_real_distribution<float> sample(-1.f, 1.f);
   auto *x = static_cast<uint16_t *>(input.contents());
-  for (size_t i = 0; i < 512 * k; ++i) x[i] = gguf_reference::f2bf(sample(rng));
+  for (size_t i = 0; i < maxRows * k; ++i) x[i] = gguf_reference::f2bf(sample(rng));
 
-  for (const uint32_t rows : {32, 33, 128, 368, 384, 511, 512}) {
+  size_t comparisons = 0;
+  for (const uint32_t rows : {32, 33, 128, 368, 384, 511, 512, 1023, 1024, 2047, 2048}) {
     @autoreleasepool {
+      const bool full = rows == 512 || rows == 1024 || rows == 2048;
+      const uint64_t needed = uint64_t{k} * (n * sizeof(uint16_t) + rows * sizeof(float));
+      if (full && (nano.scratchSize(p.shape(), rows).partials < needed || arena.sizeBytes() < needed))
+        throw std::runtime_error("insufficient Nano projection scratch");
       const uint64_t storage = uint64_t{original.plan(p, rows).storageRows()} * n;
       const Output expected(backend, storage);
-      const Names ordinary = dispatch(backend, original, p, rows, input, expected, arena);
+      // The older fullQ80 guard also prepares 4096x3072 at >=1024 rows.
+      // Force the reference onto the ordinary kernel even for that shape.
+      const auto referenceArena = full ? arena.view(0, needed - 1) : arena;
+      const Names ordinary = dispatch(backend, original, p, rows, input, expected, referenceArena);
       if (std::ranges::find(ordinary, "gguf_q80_prepare") != ordinary.end() ||
-          (rows == 512 && ordinary != Names{"gguf_prefill_mma_q80_a"}))
+          (full && ordinary != Names{"gguf_prefill_mma_q80_a"}))
         throw std::runtime_error("incorrect reference dispatch");
       const auto compare = [&](const MetalBuffer &scratch, const Names &required) {
         const Output actual(backend, storage);
@@ -111,21 +144,23 @@ void checkShape(MetalBackend &backend, const Linear &original, const Linear &nan
                                      " index=" + std::to_string(i));
         }
       };
-      if (rows == 512) {
+      if (full) {
         compare(arena.view(0, needed), {"gguf_q4k_activations", "gguf_q80_prepare", "gguf_q4k_prepared_a"});
         compare(arena.view(0, needed - 1), ordinary);
+        ++comparisons;
       } else {
         compare(arena, ordinary);
       }
     }
   }
+  return comparisons;
 }
 
 } // namespace
 
 int main(int argc, char **argv) {
   @autoreleasepool {
-    if (argc != 2) return 2;
+    if (argc != 2 && argc != 3) return 2;
     try {
       MetalBackend backend(argv[1]);
       const auto &device = backend.capabilities();
@@ -133,17 +168,35 @@ int main(int argc, char **argv) {
         throw std::runtime_error("requires a 48-core Apple7 GPU");
       const Linear original(device, Int8Activations::Off, StepKind::Prefill);
       const Linear nano(device, Int8Activations::Off, StepKind::Prefill, {}, NanoQ80::Prepare);
-      constexpr uint32_t shapes[][2] = {{3072, 18432}, {1536, 3072}, {3072, 4608}, {4096, 3072},
-                                        {3072, 12288}, {12288, 3072}, {768, 3072}, {3072, 4096}};
-      for (const auto &[k, n] : shapes) {
-        @autoreleasepool {
-          std::printf("Q8_0 k=%u n=%u ", k, n);
-          std::fflush(stdout);
-          checkShape(backend, original, nano, k, n);
-          std::puts("PASS prepared=512 fallback=32,33,128,368,384,511,scratch-1 guards=ok mismatches=0");
+      const Shape shapes[] = {
+        {3072, 18432, {"blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight", "blk.0.attn_gate.weight"}},
+        {1536, 3072, {"blk.0.attn_output.weight"}},
+        {3072, 4608, {"blk.3.attn_q.weight", "blk.3.attn_k.weight", "blk.3.attn_v.weight"}},
+        {4096, 3072, {"blk.3.attn_output.weight"}},
+        {3072, 12288, {"blk.0.ffn_up.weight"}},
+        {12288, 3072, {"blk.0.ffn_down.weight"}},
+        {768, 3072, {"blk.3.ffn_latent_up.weight"}},
+        {3072, 4096, {"blk.3.ffn_up_shexp.weight"}},
+      };
+      size_t comparisons = 0;
+      const auto run = [&](const model::GgufFile *file) {
+        for (const auto &shape : shapes) {
+          @autoreleasepool {
+            std::printf("Q8_0 weights=%s k=%u n=%u ", file ? "GGUF" : "synthetic", shape.k, shape.n);
+            std::fflush(stdout);
+            comparisons += checkShape(backend, original, nano, shape, file);
+            std::puts("PASS prepared=512,1024,2048 fallback=32,33,128,368,384,511,1023,2047,scratch-1 guards=ok mismatches=0");
+          }
         }
+      };
+      run(nullptr);
+      if (argc == 3) {
+        const model::OpenGguf source(model::NemoChonkModel::findGgufsInDirectory(argv[2]));
+        if (source.file().metadata().architecture() != "nemochonk") throw std::runtime_error("expected Nano");
+        run(&source.file());
+        source.checkUnchanged();
       }
-      std::printf("PASS Nano Q8_0 shapes=%zu\n", std::size(shapes));
+      std::printf("PASS Nano Q8_0 shapes=%zu weights=%d comparisons=%zu\n", std::size(shapes), argc - 1, comparisons);
     } catch (const std::exception &error) {
       std::fprintf(stderr, "Nano Q8_0 test failed: %s\n", error.what());
       return 1;

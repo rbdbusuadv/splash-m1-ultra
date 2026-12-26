@@ -90,6 +90,7 @@ struct NemoPendingCommand final {
   uint32_t rows = 0;
   bool useAneMixer = false;
   bool useAneFfn = false;
+  uint32_t prepared = 0;
 };
 
 class NemoChonkModel final {
@@ -304,7 +305,6 @@ private:
   std::unique_ptr<ops::AneNemoMixer> aneMixer_;
   std::unique_ptr<ops::AneNemoFfn> aneFfn_;
 
-  bool reportedPrefill_ = false;
   uint32_t position_ = 0;
   uint64_t weightBytes_ = 0;
   uint64_t stateBytes_ = 0;

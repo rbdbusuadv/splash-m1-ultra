@@ -40,8 +40,17 @@ constexpr uint64_t kAutoContextReserve = 1ULL << 30;
 constexpr uint32_t kTokenWidth = 3072;
 constexpr uint32_t kTokenRowBytes = kTokenWidth / 32 * 34;
 constexpr uint64_t kTokenTableBytes = uint64_t{NemoChonkModel::vocabulary} * kTokenRowBytes;
-constexpr uint64_t kTokenStageReserve = 2ULL << 20;
-static_assert(uint64_t{NemoChonkModel::defaultChunkRows} * kTokenRowBytes <= kTokenStageReserve);
+// The isolated streamed-embedding benchmark stages at most 2,048 rows.
+constexpr uint32_t kMaxTimingRows = 2048;
+constexpr uint64_t kTokenStageReserve = 8ULL << 20;
+static_assert(uint64_t{kMaxTimingRows} * kTokenRowBytes <= kTokenStageReserve);
+
+uint32_t timingRows() noexcept {
+  const char *v = std::getenv("SPLASH_NANO_TIMING_ROWS");
+  if (v && std::string_view(v) == "2048") return 2048;
+  if (v && std::string_view(v) == "1024") return 1024;
+  return NemoChonkModel::defaultChunkRows;
+}
 
 bool streamTokenRows() noexcept {
   const char *v = std::getenv("SPLASH_NANO_STREAM_EMBEDDINGS");
@@ -260,7 +269,7 @@ NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEna
   NemoChonkOptions opts;
   opts.bf16Kv = bf16KvRequested();
   opts.maxSeqLen = std::clamp(context, 1u, maximumContext);
-  opts.maxChunkRows = defaultChunkRows;
+  opts.maxChunkRows = timingRows();
   opts.aneMixer = aneEnabled && !envDisables("SPLASH_ANE_MIXER");
   opts.aneFfn = aneEnabled && !envDisables("SPLASH_ANE_NEMO_FFN");
   return opts;
@@ -375,7 +384,8 @@ NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesyst
       totalPages_(pageCount(options.maxSeqLen)),
       totalPositions_(totalPages_ * kv::kPageTokens),
       linearPrefill_(backend.capabilities(), options.int8Activations, ops::StepKind::Prefill, {},
-                     !options.aneMixer && !options.aneFfn && options.maxChunkRows == defaultChunkRows
+                     !options.aneMixer && !options.aneFfn && (options.maxChunkRows == defaultChunkRows ||
+                                                        options.maxChunkRows == 1024 || options.maxChunkRows == 2048)
                          ? ops::NanoQ80::Prepare
                          : ops::NanoQ80::Ordinary),
       linearDecode_(backend.capabilities(), options.int8Activations, ops::StepKind::Decode),
@@ -513,7 +523,7 @@ void NemoChonkModel::loadWeights(const std::vector<std::filesystem::path> &ggufP
     if (streamTokenRows()) {
       if (tok.type != ggml::kQ8_0 || tok.rows() != vocabulary || tok.columns() != kTokenWidth ||
           config_.hidden != kTokenWidth || tok.bytes != kTokenTableBytes ||
-          options_.maxChunkRows > defaultChunkRows)
+          options_.maxChunkRows > kMaxTimingRows)
         throw std::runtime_error("Nano embedding streaming requires the 262144 x 3072 Q8_0 input table");
       auto source = reopenWeightSource(file.source(tok.file), WeightReads::Uncached);
       if (!source) throw std::runtime_error("Nano embedding file changed before streaming");
@@ -1421,13 +1431,9 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
   // allow the residency heartbeat to keep all resident layer weights wired across them.
   command.renewResidency = useAneMixer || useAneFfn;
   metal::CommandTicket ticket = backend_.submitCommandAsync(command, std::move(completion));
-  // Report the submitted pipelines once, including any scratch fallback.
-  if (!reportedPrefill_ && rows == defaultChunkRows) {
-    reportedPrefill_ = true;
-    const auto count = std::ranges::count(graph.dispatches(), "gguf_q80_prepare", &metal::ComputeDispatch::pipelineName);
-    logLine("Nano prefill rows=", rows, " gguf_q80_prepare=", count);
-  }
-  return NemoPendingCommand{std::move(ticket), rows, useAneMixer, useAneFfn};
+  // Count after submission, off the GPU critical path.
+  const auto count = std::ranges::count(graph.dispatches(), "gguf_q80_prepare", &metal::ComputeDispatch::pipelineName);
+  return NemoPendingCommand{std::move(ticket), rows, useAneMixer, useAneFfn, static_cast<uint32_t>(count)};
 }
 
 NemoChonkStepStats NemoChonkModel::finishChunk(NemoPendingCommand &pending) {
@@ -1439,6 +1445,12 @@ NemoChonkStepStats NemoChonkModel::finishChunk(NemoPendingCommand &pending) {
   }
   if (!okFfn) {
     throw std::runtime_error("NemoChonk ANE FFN failed: " + aneFfn_->reason());
+  }
+  if (pending.rows > 1) {
+    const double buffer = t.longestBufferSeconds > 0 ? t.longestBufferSeconds : t.gpuSeconds;
+    logLine("CHUNK pos=", position_, " rows=", pending.rows, " prepared=", pending.prepared,
+            " gpu_us=", std::llround(t.gpuSeconds * 1e6), " buffer_us=", std::llround(buffer * 1e6),
+            " control=", std::getenv("SPLASH_NANO_FORCE_ORDINARY") ? 1 : 0);
   }
   position_ += pending.rows;
   return {t.gpuSeconds, t.wallSeconds};

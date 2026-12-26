@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -166,11 +167,11 @@ void printProfileTable(const char *title, const std::vector<metal::DispatchTimin
   std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a.second.ms > b.second.ms; });
 
   std::printf("\n=== GPU PROFILE: %s ===\n", title);
-  std::printf("Fused GPU time: %.2f ms | Sum of isolated dispatches: %.2f ms (%zu dispatches)\n",
+  std::printf("Fused GPU time: %.6f ms | Sum of isolated dispatches: %.6f ms (%zu dispatches)\n",
               fusedMs, totalMs, timings.size());
   std::printf("%-48s %6s %9s %7s\n", "Pipeline", "Count", "GPU ms", "Share");
   for (const auto &[name, agg] : sorted) {
-    std::printf("%-48s %6llu %9.3f %6.1f%%\n", name.c_str(), agg.count, agg.ms,
+    std::printf("%-48s %6llu %12.6f %6.2f%%\n", name.c_str(), agg.count, agg.ms,
                 totalMs > 0.0 ? (100.0 * agg.ms / totalMs) : 0.0);
   }
 }
@@ -190,7 +191,8 @@ void runProfile(metal::MetalBackend &backend, NemoChonkModel &model, const std::
   (void)model.prefill(denseChunk);
   auto denseTimings = metal::BackendInstrumentation::takeDispatchProfile(backend);
   metal::BackendInstrumentation::setDispatchProfiling(backend, false);
-  printProfileTable("Prefill 512 tokens (dense DSA, pos 0..511)", denseTimings, fusedDense2.gpuSeconds * 1e3);
+  printProfileTable(("Dense prefill rows=" + std::to_string(nDense) + " pos=0").c_str(),
+                    denseTimings, fusedDense2.gpuSeconds * 1e3);
 
   // 2) Decode at pos 512 (dense DSA)
   const uint32_t tok0 = model.argmaxToken();
@@ -199,7 +201,8 @@ void runProfile(metal::MetalBackend &backend, NemoChonkModel &model, const std::
   (void)model.decode(model.argmaxToken());
   auto decDenseTimings = metal::BackendInstrumentation::takeDispatchProfile(backend);
   metal::BackendInstrumentation::setDispatchProfiling(backend, false);
-  printProfileTable("Decode 1 token (dense DSA, pos ~513)", decDenseTimings, fusedDecDense.gpuSeconds * 1e3);
+  printProfileTable(("Dense decode pos=" + std::to_string(nDense + 1)).c_str(), decDenseTimings,
+                    fusedDecDense.gpuSeconds * 1e3);
 
   // 3) Sparse prefill chunk & sparse decode (if longPrompt > 2560 tokens)
   if (longPrompt.size() >= 2560 + nDense) {
@@ -214,7 +217,7 @@ void runProfile(metal::MetalBackend &backend, NemoChonkModel &model, const std::
     (void)model.prefill(sparseChunk);
     auto sparseTimings = metal::BackendInstrumentation::takeDispatchProfile(backend);
     metal::BackendInstrumentation::setDispatchProfiling(backend, false);
-    printProfileTable("Prefill 512 tokens (sparse top-2048 DSA, pos 2560..3071)", sparseTimings,
+    printProfileTable(("Sparse prefill rows=" + std::to_string(nDense) + " pos=2560").c_str(), sparseTimings,
                       fusedSparse.gpuSeconds * 1e3);
 
     const auto fusedDecSparse = model.decode(model.argmaxToken());
@@ -222,7 +225,7 @@ void runProfile(metal::MetalBackend &backend, NemoChonkModel &model, const std::
     (void)model.decode(model.argmaxToken());
     auto decSparseTimings = metal::BackendInstrumentation::takeDispatchProfile(backend);
     metal::BackendInstrumentation::setDispatchProfiling(backend, false);
-    printProfileTable("Decode 1 token (sparse top-2048 DSA, pos ~3073)", decSparseTimings,
+    printProfileTable(("Sparse decode pos=" + std::to_string(2561 + nDense)).c_str(), decSparseTimings,
                       fusedDecSparse.gpuSeconds * 1e3);
   }
   (void)fusedDense;
@@ -231,6 +234,38 @@ void runProfile(metal::MetalBackend &backend, NemoChonkModel &model, const std::
 double medianOf(std::vector<double> v) {
   std::sort(v.begin(), v.end());
   return v[v.size() / 2];
+}
+
+// Give the isolated VM monitor exact phase boundaries outside the timer.
+void phase(const std::string &name) {
+  if (!std::getenv("SPLASH_NANO_MONITOR")) return;
+  std::printf("PHASE %s\n", name.c_str());
+  std::fflush(stdout);
+  if (std::getchar() != 'g') throw std::runtime_error("VM monitor closed");
+}
+
+void checkOrdinary(NemoChonkModel &model, const std::string &benchPath) {
+  NSDictionary *prompts = loadJsonFile(benchPath);
+  if (std::getenv("SPLASH_NANO_FORCE_ORDINARY")) throw std::runtime_error("control already enabled");
+  for (const std::string size : {"2048", "6000"}) {
+    const auto ids = readTokenArray(prompts[[NSString stringWithUTF8String:size.c_str()]]);
+    phase("prepared-" + size);
+    model.reset();
+    (void)model.prefill(ids);
+    const auto source = model.logits();
+    if (source.size() != 262144 || !std::ranges::all_of(source, [](float f) { return std::isfinite(f); }))
+      throw std::runtime_error("bad prefill logits");
+    const std::vector<float> reference(source.begin(), source.end());
+    phase("ordinary-" + size);
+    if (setenv("SPLASH_NANO_FORCE_ORDINARY", "1", 1)) throw std::runtime_error("setting control");
+    model.reset();
+    (void)model.prefill(ids);
+    if (unsetenv("SPLASH_NANO_FORCE_ORDINARY")) throw std::runtime_error("clearing control");
+    if (std::memcmp(reference.data(), model.logits().data(), source.size_bytes()))
+      throw std::runtime_error("different ordinary and prepared logits at " + size);
+    std::printf("EXACT rows=%u tokens=%zu fp32=%zu mismatches=0\n", model.options().maxChunkRows,
+                ids.size(), source.size());
+  }
 }
 
 void runBenchmark(NemoChonkModel &model, const std::string &promptsPath, uint32_t repeats,
@@ -258,6 +293,27 @@ void runBenchmark(NemoChonkModel &model, const std::string &promptsPath, uint32_
 
   NSMutableArray *jsonResults = [NSMutableArray array];
 
+  if (std::getenv("SPLASH_NANO_TIMING")) {
+    // Warm up all measured shapes and the sparse kernels before collecting samples.
+    const auto tokens = readTokenArray(prompts[@"6000"]);
+    model.reset();
+    (void)model.prefill(tokens);
+    const size_t rows = model.options().maxChunkRows;
+    if (tokens.size() != 6000 || !rows || 2048 % rows) throw std::runtime_error("invalid timing fixture");
+    phase("dense");
+    // A fixed interval of full chunks, no sparse scoring or vocabulary head.
+    // Keep each fused command intact. There is no per-dispatch profiling here.
+    model.reset();
+    const auto start = Clock::now();
+    double gpu = 0;
+    for (size_t pos = 0; pos < 2048; pos += rows) {
+      auto pending = model.submitChunk(std::span<const uint32_t>(tokens.data() + pos, rows), false, {});
+      gpu += model.finishChunk(pending).gpuSeconds;
+    }
+    const double wall = std::chrono::duration<double>(Clock::now() - start).count();
+    std::printf("DENSE_WINDOW rows=2048 wall_s=%.9f gpu_s=%.9f\n", wall, gpu);
+  }
+
   for (const std::string &szKey : sizes) {
     NSArray *arr = prompts[[NSString stringWithUTF8String:szKey.c_str()]];
     if (!arr) continue;
@@ -267,10 +323,15 @@ void runBenchmark(NemoChonkModel &model, const std::string &promptsPath, uint32_
     NSMutableArray *runsJson = [NSMutableArray array];
 
     for (uint32_t r = 0; r < repeats; ++r) {
+      phase("timed-" + szKey);
       model.reset();
       const auto t0 = Clock::now();
       const NemoChonkStepStats pf = model.prefill(toks);
       const double pfWall = std::chrono::duration<double>(Clock::now() - t0).count();
+      if (std::getenv("SPLASH_NANO_TIMING")) {
+        std::printf("PREFILL rows=%zu wall_s=%.9f gpu_s=%.9f\n",
+                    toks.size(), pfWall, pf.gpuSeconds);
+      }
       uint32_t nextTok = model.argmaxToken();
 
       // Match llama.cpp eval timing: nPredict - 1 decode steps produce tokens 2..nPredict
@@ -390,7 +451,11 @@ int main(int argc, char **argv) {
         }
       }
 
-      metal::MetalBackend backend(metallibPath);
+      if (benchPath.empty() || opts.aneMixer || opts.aneFfn || opts.bf16Kv ||
+          !std::getenv("SPLASH_NANO_STREAM_EMBEDDINGS") || std::getenv("SPLASH_NANO_FORCE_ORDINARY"))
+        throw std::runtime_error("expected streamed, prepared, GPU-only benchmark with a fixture");
+      metal::MetalBackend backend(metallibPath, metal::kResidencyKeepAliveSeconds, metal::kCommandTimeoutSeconds,
+                                  metal::MetalBackend::BusyResidency::RenewWithinBudget);
       const auto &caps = backend.capabilities();
       std::printf("Device: %s (Apple%u, %u cores)\n", caps.deviceName.c_str(),
                   caps.appleGpuFamily, caps.plannedGpuCores());
@@ -425,7 +490,17 @@ int main(int argc, char **argv) {
         } else {
           profPrompt.assign(3200, 1032u);
         }
+        phase("profile");
         runProfile(backend, model, profPrompt);
+      }
+      if (std::getenv("SPLASH_NANO_COMPARE")) {
+        checkOrdinary(model, benchPath);
+      }
+      if (std::getenv("SPLASH_NANO_TIMING")) {
+        const auto peak = backend.memoryStats();
+        std::cout << "MEMORY weights=" << model.weightBytes() << " state=" << model.stateBytes()
+                  << " scratch=" << model.scratchBytes() << " peak=" << peak.peakAllocatedBytes
+                  << " device_peak=" << peak.devicePeakAllocatedBytes << std::endl;
       }
       if (const auto *ane = model.aneMixer()) {
         const auto &s = ane->served();
@@ -439,6 +514,7 @@ int main(int argc, char **argv) {
                     s.commands, s.evaluations, s.milliseconds,
                     s.evaluations ? (s.milliseconds / double(s.evaluations)) : 0.0);
       }
+      phase("done");
       return exitCode;
     } catch (const std::exception &e) {
       std::fprintf(stderr, "nemochonk-benchmark error: %s\n", e.what());

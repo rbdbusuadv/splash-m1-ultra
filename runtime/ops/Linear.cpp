@@ -255,7 +255,7 @@ Linear::Linear(const DeviceCapabilities &device, Int8Activations int8Activations
 bool Linear::prepareNanoQ80(uint32_t rows, uint32_t k, uint32_t n) const noexcept {
   // Full chunks only. Nano packs Q/K/V/gate into one 18,432-column projection
   // and Q/K/V into 4,608. The narrower index, latent and beta/alpha plans split K.
-  if (!nanoQ80_ || rows != 512) return false;
+  if (!nanoQ80_ || (rows != 512 && rows != 1024 && rows != 2048)) return false;
   return (k == 3072 && (n == 18432 || n == 4608 || n == 12288 || n == 4096)) ||
          (n == 3072 && (k == 1536 || k == 4096 || k == 12288 || k == 768));
 }
