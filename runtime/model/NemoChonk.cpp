@@ -384,8 +384,8 @@ NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesyst
       totalPages_(pageCount(options.maxSeqLen)),
       totalPositions_(totalPages_ * kv::kPageTokens),
       linearPrefill_(backend.capabilities(), options.int8Activations, ops::StepKind::Prefill, {},
-                     !options.aneMixer && !options.aneFfn && (options.maxChunkRows == defaultChunkRows ||
-                                                        options.maxChunkRows == 1024 || options.maxChunkRows == 2048)
+                     !options.aneMixer && !options.aneFfn && options.maxChunkRows <= kMaxTimingRows &&
+                             options.maxChunkRows >= defaultChunkRows && options.maxChunkRows % defaultChunkRows == 0
                          ? ops::NanoQ80::Prepare
                          : ops::NanoQ80::Ordinary),
       linearDecode_(backend.capabilities(), options.int8Activations, ops::StepKind::Decode),
@@ -1192,6 +1192,11 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
 
     // 2. Run all 40 layers with fused wide-residual write+read boundaries and optional ANE mixer/FFN offload.
     for (uint32_t il = 0; il < config_.blocks; ++il) {
+      // Break before layers 10, 20 and 30 so the final head stays in the fourth buffer.
+      // The model keeps a single recurrent scan and one completion for each joined command.
+      if (rows > defaultChunkRows && rows % defaultChunkRows == 0 && !options_.aneMixer &&
+          !options_.aneFfn && il && il % 10 == 0)
+        graph.split();
       const LayerWeights &l = layers_[il];
       const bool aneLayer = useAneMixer && aneMixer_->offloadsLayer(il);
       bool shortcutMoeRan = false;

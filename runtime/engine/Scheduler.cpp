@@ -154,6 +154,7 @@ void Scheduler::resourcesReady(uint64_t id, uint32_t processed) {
     throw std::logic_error("suspended request requires resumeFromResources");
   }
   request.promptProcessed = processed;
+  request.fromCache = processed != 0;
   request.rowsCounted = processed;
   request.decodeStage = DecodeStage::Regular;
   request.phase =
@@ -187,6 +188,7 @@ void Scheduler::resumeFromResources(uint64_t id, uint32_t processed,
   request.rowsCounted = std::max(request.rowsCounted, processed) -
                         (request.promptProcessed - std::min(request.promptProcessed, processed));
   request.promptProcessed = processed;
+  request.fromCache = processed != 0;
   request.prefillStarted = false;
   request.spec.prefillTokens = replayTokens;
   request.phase = Phase::Prefill;
@@ -517,8 +519,9 @@ uint32_t Scheduler::groupRows(const Lane &lane) const {
 }
 
 uint32_t Scheduler::ownRows(const Lane &lane) const {
-  return std::min({uncontendedRows(lane.remaining(), groupRows(lane)), config_.limits.commandRows,
-                   lane.shape.rowCap});
+  const uint32_t block = config_.limits.prefillBlockRows;
+  return std::min({uncontendedRows(lane.remaining(), groupRows(lane)),
+                   block ? block : config_.limits.commandRows, lane.shape.rowCap});
 }
 
 bool Scheduler::contended(RequestPriority priority) const {
@@ -602,8 +605,9 @@ uint32_t Scheduler::isolatedRows(const Lane &leader) const {
   // A short warm-up can cross a projection split threshold just from
   // startup time. Measure one aligned tile of this prompt instead. Keep
   // tighter command or buffer bounds adaptive even on the first tile.
+  const uint32_t block = config_.limits.prefillBlockRows;
   if (config_.limits.startPrefillAtAlignment && !leader.request->prefillStarted &&
-      leader.remaining() > config_.limits.commandRows && config_.tailAlignment &&
+      leader.remaining() > (block ? block : config_.limits.commandRows) && config_.tailAlignment &&
       config_.isolatedBoundMilliseconds >= kDefaultPrefillCommandMilliseconds && config_.isolatedBuffers >= 2)
     return config_.tailAlignment;
   if (!measured_ || measured_->milliseconds <= 0.0)
@@ -615,8 +619,14 @@ uint32_t Scheduler::isolatedRows(const Lane &leader) const {
   const double pairs = double(layerPairs({&probe, 1}));
   const double deeper =
       measured_->pairs && pairs > double(measured_->pairs) ? double(measured_->pairs) / pairs : 1.0;
-  const double fitting = measured_->rows * config_.isolatedBoundMilliseconds * config_.isolatedBuffers /
-                         measured_->milliseconds * deeper;
+  double fitting = measured_->rows * config_.isolatedBoundMilliseconds * config_.isolatedBuffers /
+                   measured_->milliseconds * deeper;
+  // The extra buffers only apply to joins. If one block would be cut
+  // under the original two-buffer bound, preserve that cut.
+  if (block && config_.isolatedBuffers > 2) {
+    const double original = fitting * 2 / config_.isolatedBuffers;
+    if (original < block) fitting = original;
+  }
   if (fitting >= kChunk)
     return kChunk;
   // With tail alignment the bound keeps the most whole multiples of it that
@@ -681,6 +691,19 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   if (unitRows < lanes.front().rows) {
     lanes.front().rows = unitRows;
     result.boundCuts += cut || (promotion && group);
+  }
+  // Start with the original command. Only extend a full isolated block,
+  // stopping before any block that the resident decoder splits for capture.
+  if (const uint32_t block = config_.limits.prefillBlockRows;
+      block && !group && !cut && !promotion && !leader.request->fromCache &&
+      lanes.front().rows == block && leader.shape.nextCapture > leader.processed) {
+    const uint32_t ceiling = std::min({unitRows, config_.limits.commandRows, leader.remaining(),
+                                      leader.shape.rowCap, leader.shape.nextCapture - leader.processed});
+    for (uint32_t rows = ceiling / block * block; rows > block; rows -= block) {
+      lanes.front().rows = rows;
+      if (withinPairs(lanes)) break;
+      lanes.front().rows = block;
+    }
   }
   uint32_t passes = passesFor(lanes, group);
   const auto indexPageLanes = [&](const std::vector<model::PrefillLane> &with, std::span<const Lane> of,

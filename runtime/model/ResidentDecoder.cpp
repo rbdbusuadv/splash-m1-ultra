@@ -252,8 +252,11 @@ void ResidentDecoder::clearPages(std::span<const uint32_t> pages) {
 }
 
 CommandLimits ResidentDecoder::commandLimits() const noexcept {
-  return {.commandRows = model_.options().maxChunkRows, .lanes = 1,
-          .startPrefillAtAlignment = !model_.options().aneMixer && !model_.options().aneFfn};
+  const bool gpu = !model_.options().aneMixer && !model_.options().aneFfn;
+  const uint32_t rows = model_.options().maxChunkRows;
+  constexpr uint32_t block = NemoChonkModel::defaultChunkRows;
+  return {.commandRows = rows, .lanes = 1, .startPrefillAtAlignment = gpu,
+          .prefillBlockRows = gpu && rows > block ? block : 0u};
 }
 
 CommandWork ResidentDecoder::prefillWork(std::span<const PrefillLane> lanes, uint32_t, uint32_t) const {
@@ -269,9 +272,10 @@ CommandWork ResidentDecoder::prefillWork(std::span<const PrefillLane> lanes, uin
 }
 
 uint32_t ResidentDecoder::prefillCommandBuffers() const noexcept {
-  // ANE offload splits each prefill chunk into >100 short hostBeside command buffers;
-  // GPU-only 512-row chunks run in ~1.1s, well within the display-stall budget.
-  return (model_.aneMixer() || model_.aneFfn()) ? 8u : 2u;
+  // Joined GPU chunks split at ten-layer boundaries. Keep the existing
+  // allowances for ANE and the original single-block configuration.
+  if (model_.aneMixer() || model_.aneFfn()) return 8u;
+  return commandLimits().prefillBlockRows ? 4u : 2u;
 }
 
 uint32_t ResidentDecoder::prefillTailAlignment() const noexcept {
