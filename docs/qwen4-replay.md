@@ -1,5 +1,7 @@
 # Qwen4 replay consistency at 128K
 
+> Historical experiment. The [current Qwen4 policy](qwen4-preserve-cold.md) preserves the cold answer. The earlier method here changed it and produced a complete program that failed its own test.
+
 [Issue #1](https://github.com/rbdbusuadv/splash-m1-ultra/issues/1) tracks differences between cold generation and regeneration of an identical prompt. These measurements use the [patched unified build](https://github.com/rbdbusuadv/splash-m1-ultra/commit/96e9696812ba29c14cfdcbb58b9a0c16e1dbd636) on an Apple M1 Ultra with 48 GPU cores and 64 GiB of unified memory.
 
 **The same answer appeared in all 22 requests.** Two independent cold runs and 20 replays matched byte for byte, including two confirmed SSD restores and four weight reloads. Every replay reused 131,040 tokens and processed the remaining 32. The new answer matches the unmodified engine's exact-state replay and differs from the archived cold answer. This test measures consistency. It cannot tell which answer is more accurate.
@@ -35,32 +37,6 @@ The first stored cache grew from 1,427.41 to 1,471.47 MiB with exact recurrent s
 
 ## Reproduce
 
-These instructions apply to the [original alignment experiment](https://github.com/rbdbusuadv/splash-m1-ultra/commit/96e9696812ba29c14cfdcbb58b9a0c16e1dbd636). The [new review](qwen4-preserve-cold.md) preserves the original cold path and uses a different switch. The older alignment mode agreed with itself but failed the complete program check.
+Use the [archived instructions](https://github.com/rbdbusuadv/splash-m1-ultra/blob/bc881eb63259572b41dbf57c02050bafc66acff5/docs/qwen4-replay.md#reproduce) to repeat this historical experiment. For this checkout use the [cold-chunk instructions](qwen4-preserve-cold.md#reproduce) and the [current replay check](replay-128k.md).
 
-Use `kelvincht/Qwen4-35B-A3B-Unbound-oQ45-Splash` with BF16 activations, FP32 running state, eight draft rows, automatic embedding streaming and 100% GPU share. Build from the source above and run the checkpoint regression test.
-
-```sh
-make -j4 build/splash build/engine-tests/engine
-make verify-build-identity
-build/engine-tests/engine --filter checkpoints/testAlignedReplayTail
-```
-
-Set `SPLASH_QWEN4_ALIGN_REPLAY=1` in the test server environment. Include these options in the launch command, using an empty dedicated cache directory for each independent cold series.
-
-```sh
---max-context 524288 --max-concurrent-requests 1 --kv-format nvfp4 \
---verify-rows all --cached-states exact --idle-release off \
---persistent-cache --max-cache-disk 32G --cache-dir "$TEST_CACHE"
-```
-
-Confirm the startup log contains `Qwen4: aligned greedy replay tail enabled`. The alignment switch defaults to off and requires Qwen4, one lane, all rows and exact cached states. The split applies to greedy text generation. Image requests, scoring and sampled requests skip the split. The verification and precision options apply server-wide.
-
-Run the [standard replay check](replay-128k.md) with the isolated test server's loopback origin in `ORIGIN`.
-
-```sh
-python3 dev/benchmarks/replay_128k.py qwen4 --run "$ORIGIN" --ssd
-```
-
-This checks a cold completion, four RAM repeats and an SSD restore. To reproduce the historical timing comparison, follow the eight-request sequence above after restart. For the controls, unset the alignment switch and select the verification and cache precision shown in the tables.
-
-The new native test covers greedy replay, a longer generation prefix, disabled alignment, sampling and refused capture. The unified build and its [M1 Ultra backport](https://github.com/rbdbusuadv/splash-m1-ultra/commit/57e045261254001d4bd660a2d2186d67fa605081) each went from 499 to 500 passing engine tests with the same 70 pre-existing failures. The backport passed the build identity check and the native test. Only the unified build ran the 128K comparison. General determinism under memory pressure, concurrent traffic and other prompts remains unverified.
+The original native test covered greedy replay, a longer generation prefix, disabled alignment, sampling and refused capture. The unified build and its [M1 Ultra backport](https://github.com/rbdbusuadv/splash-m1-ultra/commit/57e045261254001d4bd660a2d2186d67fa605081) each went from 499 to 500 passing engine tests with the same 70 pre-existing failures. The backport passed the build identity check and the native test. Only the unified build ran the 128K comparison. General determinism under memory pressure, concurrent traffic and other prompts remains unverified.

@@ -1,103 +1,129 @@
 # Splash for M1 Ultra
 
-A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/splash) of [Inco’s Splash](https://github.com/incoai/splash), based on [PR #186](https://github.com/paperniuk/splash/pull/186). The results below come from an Apple M1 Ultra with 48 GPU cores and 64 GiB of unified memory.
+A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/splash) of [Inco’s Splash](https://github.com/incoai/splash), based on [PR #186](https://github.com/paperniuk/splash/pull/186).
+
+## Settings for the published 128K runs
+
+One build now includes the Qwen4, Muse and Nano changes. The published timings below come from the individual revisions linked in each comparison. To repeat them, use a 48-core M1 Ultra with 64 GB of unified memory, one model at a time and full GPU share. Each model has its own [pinned prompt](#reproduce-the-128k-inputs) of 131,072 tokens. Generate 128 tokens at temperature zero with EOS ignored.
+
+| Model | Server settings | Environment and defaults |
+|---|---|---|
+| [Qwen4 Unbound oQ45](docs/qwen4-prefill-128k.md) | `--kv-format nvfp4 --state-format fp32 --cached-states exact`. All experts resident, 243,302,400-byte PLE row cache. | Set `SPLASH_QWEN4_REPLAY_COLD_CHUNK=1` (default off). Leave `SPLASH_FORCE_ORDINARY_PREFILL` off to reuse prepared AF8G64 weights. |
+| [Muse Glimmer 1.5 Uncensored Q4_K_S v6](docs/reply-128k.md) | `--kv-format bf16 --disable-ane` | Set `SPLASH_MUSE_ACCELERATE=1` (default off). Keep `SPLASH_MUSE_DRAFT_ROWS=8` (default). |
+| [Mistral 5 Nano Unbound MXFP4_MOE](docs/nano-prefill-128k.md) | `--max-context 256K --idle-release off --disable-ane`. Direct decoding, FP8 E4M3 KV and RAM replay only. | Set `SPLASH_NANO_STREAM_EMBEDDINGS=1` (default off) and `SPLASH_NANO_PREFILL_ROWS=2048` (default 512). Leave `SPLASH_NANO_BF16_KV` off. |
+
+Set the environment variables before launching the server. Qwen4 and Muse share these options. Use the matching eight-row draft and a separate empty `TEST_CACHE` directory for each series. Keep that directory across the SSD restart.
+
+```sh
+--max-context 512K --idle-release off --max-concurrent-requests 1 --weights original --activations bf16 \
+--verify-rows all --persistent-cache --max-cache-disk 32G --cache-dir "$TEST_CACHE"
+```
+
+Persistent caching is off by default. For Qwen4, the automatic memory planner selected the expert residency and PLE cache size above. For Nano, 2,048-row prefill requires the 48-core M1 Ultra with the Neural Engine disabled. Check the startup log for `Nano prefill configured rows=2048`.
+
+## Qwen4 and Muse reply speed at 128K
+
+On an M1 Ultra with 48 GPU cores and 64 GB of unified memory, Qwen4 generated **135.90 tokens/s** and Muse **52.57 tokens/s** after reading 131,072 uncached tokens. Both returned the same 128-token answer as their respective controls, byte for byte.
+
+| Model and measured source | Before (output tok/s) | After (output tok/s) | Generation gain | Prefill before → after (input tok/s) |
+|---|---:|---:|---:|---:|
+| [Qwen4-35B-A3B Unbound oQ45](https://github.com/rbdbusuadv/splash-m1-ultra/tree/qwen4-reply) | 125.26 | **135.90** | **+8.50%** | 1,420.20 → 1,419.31 |
+| [Muse Glimmer 1.5 30B Uncensored Q4_K_S v6](https://github.com/rbdbusuadv/splash-m1-ultra/tree/muse-reply) | 50.38 | **52.57** | **+4.36%** | 216.70 → 216.54 |
+
+Both builds group eight layers per Metal command buffer during decoding. Muse also uses eight-row Q4_K kernels that preserve the original rounding. **One matched 128K run per build** showed faster generation with unchanged draft acceptance and peak engine memory. Prefill and total request time changed by less than 0.1% in each pair.
+
+[Measurements and reproduction steps](docs/reply-128k.md) · [Per-request CSV](docs/reply-128k.csv)
+
+## Qwen4 prefill on the M1 Ultra at 128K
+
+As of 25 December 2026, this fork delivered the [**fastest publicly documented full 128K cold prefill we found**](docs/qwen4-prefill-128k.md#public-comparison) for Qwen4-35B-A3B on an Apple M1 Ultra with 48 GPU cores and 64 GB of unified memory.
+
+Qwen4-35B-A3B Unbound oQ45 averaged **1,421.08 input tokens/s** over two cold runs, processing 131,072 uncached tokens in **92.23 seconds** on average. A separate cold confirmation reached 1,422.90 tokens/s.
+
+| Change | Before (tok/s) | After (tok/s) | Prefill gain | Time saved per prompt |
+|---|---:|---:|---:|---:|
+| Reuse unpacked AF8G64 weights across tiles | 1,317.51 | 1,400.02 | **+6.26%** | 5.86 s |
+| Process two Gated DeltaNet state rows per lane | 1,398.79 | 1,421.08 | **+1.59%** | 1.47 s |
+
+Each row uses its own matched controls. The second comparison kept AF8G64 preparation enabled on both builds. **All 48 answers** matched the 128-token reference byte for byte across cold requests, RAM hits and SSD restores. Peak engine memory held at 26.51 GiB. Generation speed varied across runs.
+
+[Measured source on `qwen4-prefill`](https://github.com/rbdbusuadv/splash-m1-ultra/tree/qwen4-prefill) · [Method and reproduction steps](docs/qwen4-prefill-128k.md) · [Per-request CSV](docs/qwen4-prefill-128k.csv)
+
+## Mistral 5 Nano prefill on the M1 Ultra at 128K
+
+Mistral 5 Nano 95B-A7B Unbound MXFP4_MOE processed **131,072 uncached tokens in 142.80 seconds** at **917.85 tokens/s** on the 48-core M1 Ultra with 64 GB of unified memory. Splash changed how it batches work and reuses unpacked weights. The model weights stayed the same.
+
+| Change | Before (tok/s) | After (tok/s) | Prefill gain | Time saved per prompt |
+|---|---:|---:|---:|---:|
+| Prepare eligible Q8_0 weights once per 512-row chunk | 763.68 | 804.85 | **+5.39%** | 8.78 s |
+| Join up to four 512-row blocks with preparation enabled | 804.66 | 917.85 | **+14.07%** | 20.09 s |
+
+The first row compares two cold runs per build. The second compares one run per installed build, with separate isolated checks. Joining blocks raised peak engine memory from 50.51 to 51.07 GiB. Generation held near 45.27 tokens/s. **All 40 completions** across both experiments matched the reference byte for byte, including 32 RAM replays.
+
+[128K results, settings and limits](docs/nano-prefill-128k.md) · [Per-request CSV](docs/nano-prefill-128k.csv) · [Original baseline](docs/mistral-5-nano.md)
+
+## M1 Ultra vs M1 Max at 128K
+
+Both Macs used the same Qwen4 revision in this earlier comparison, before AF8G64 preparation and the two-row scan. Each cold run used **131,072 uncached input tokens** and **128 greedy output tokens**. The prompt for each model was identical across Macs. Prefill measures prompt processing and decode measures generation, both in tokens per second. **TTFT** is time to first token, excluding model loading.
+
+| Model | Ultra prefill | Max prefill | Ultra decode | Max decode | Ultra TTFT | Max TTFT |
+|---|---:|---:|---:|---:|---:|---:|
+| **Qwen4 35B** oQ45 | 1,315.98 | 660.41 | 122.84 | 43.18 | 99.60 s | 198.47 s |
+| **Muse 30B** Q4_K_S v6 | 215.95 | 85.62 | 50.35 | 28.65 | 606.95 s | 1,530.94 s |
+| **Nano 95B** MXFP4_MOE | 763.79 | — | 45.07 | — | 171.61 s | — |
+
+The Ultra processed the Qwen4 prompt **1.99×** as fast as the Max and the Muse prompt **2.52×** as fast. Muse returned identical text on both Macs. Qwen4 was consistent on each Mac but produced different text across the two, which can affect speculative decoding speed.
+
+| [Mac Studio (2022)](https://support.apple.com/en-us/111900) | CPU cores | GPU cores | Unified memory | Rated bandwidth |
+|---|---:|---:|---:|---:|
+| **M1 Ultra** | 20 | 48 | 64 GiB | 800 GB/s |
+| **M1 Max** | 10 | 24 | 32 GiB | 400 GB/s |
+
+**Nano did not fit on the 32 GiB Max.** The engine still required 50,663 MiB with a 4K context. Muse used a 256K limit on the Max and 512K on the Ultra. Both processed the full 128K prompt.
+
+[Cold and cached results, builds and test conditions](docs/m1-studio-128k.md) · [View the measurements (CSV)](docs/m1-studio-128k.csv)
 
 ## Performance enhancements
 
 ### 128K context
 
+These earlier M1 Ultra tests compare software builds. They use different Qwen4 settings and a different Muse checkpoint from the [two-Mac comparison](#m1-ultra-vs-m1-max-at-128k).
+
 **128K is the publication standard for this fork.** Each benchmark uses **131,072 uncached input tokens** and **128 greedy output tokens**. We use shorter prompts locally to screen patches. To qualify as an optimisation, a patch must show a repeatable gain at 128K with the same model and settings.
 
 Wall time includes the request and response, excluding model load and warm-up. Compare builds within each model. The tokenisers fit different amounts of source text into the same token budget.
 
-### Qwen4 replay preserving the cold answer
-
-The [opt-in review build](docs/qwen4-preserve-cold.md) reproduced the original 128-token answer on the cold request, all four RAM hits and the SSD restore. It keeps the original cold batch shape and recomputes the last 4,096 tokens on replay. Cold wall time was **100.69 s**. Median RAM replay increased from **1.11 s to 4.37 s** and SSD restore from **1.35 s to 4.70 s**. The earlier alignment experiment consistently reproduced a program that failed its own test.
-
-The [complete program check](docs/qwen4-preserve-cold.md#complete-program-check) matched the reviewed 1,509-token cold answer in all six requests. That program passed its own tests and calculated all 71 station totals correctly. The full-program series uses a longer output limit and is separate from the speed benchmark.
-
-### Cache consistency standard for all three models
-
-Run the [128K replay check](docs/replay-128k.md) alongside cold benchmarks. Each model must reproduce its cold completion byte for byte on four RAM hits. Qwen4 and Muse must also match after a verified SSD restore. Nano supports RAM replay only. The default check requires 131,040 tokens reused and 32 recomputed. The [Qwen4 cold-chunk review](docs/qwen4-preserve-cold.md) uses a separate check for 126,976 reused and 4,096 recomputed tokens.
-
-**[128K results with the Qwen4 patch](docs/replay-128k-results.md)** on the unified review build showed cold wall times within 0.4% of the previous unified benchmark. Qwen4 matched its cold answer on 10 of 10 replays and Nano on 4 of 4. Muse Glimmer 1.5 Q4_K matched on 0 of 5. The same discrepancy occurred on the unpatched build. All five Muse replays agreed with one another on both builds.
-
-**[Muse Glimmer 1.5 Uncensored Q4_K_S v6 at 128K](docs/replay-128k-results.md#muse-q4_k_s-at-128k)** matched its cold answer on all four RAM hits and the SSD restore in a separate test on the pre-patch unified engine. Each replay reused 131,040 tokens. This result covers one prompt and one checkpoint.
-
-### Earlier Qwen4 cache consistency experiment at 128K
-
-The [opt-in fix for issue #1](https://github.com/rbdbusuadv/splash-m1-ultra/issues/1) produced **one byte-identical answer across two cold runs and 20 replays** on the [unified build](https://github.com/rbdbusuadv/splash-m1-ultra/commit/96e9696812ba29c14cfdcbb58b9a0c16e1dbd636). Each hit reused 131,040 tokens and processed 32. Automatic verification produced three distinct answers in eight replays.
-
-Median cold wall time was **100.491 s** against **100.482 s** for a fresh control. Median RAM replay time was **1.077 s** against **1.148 s**. The new answer differs from the historical cold answer. Exact state used 44.06 MiB more for the first stored cache. The [128K comparison and reproduction steps](docs/qwen4-replay.md) cover the setting changes, SSD checks and limits.
-
-### One build for all three models at 128K
-
-**All three models matched their own archived answers byte for byte** on revision `59ff8c53`. Each used the same Splash executable and Metal libraries on a 48-core M1 Ultra with 64 GiB of memory. Nano’s two runs are shown as medians.
-
-| Model | Cold runs | Prefill tokens/s | Generation tokens/s | First token (s) | Wall (s) | Peak GiB |
-|---|---:|---:|---:|---:|---:|---:|
-| Qwen4-35B-A3B Unbound oQ45 | 1 | 1,317.35 | 125.18 | 99.50 | 100.58 | 25.35 |
-| Muse Glimmer 1.5 30B Q4_K | 1 | 218.17 | 55.82 | 600.79 | 603.12 | 19.37 |
-| Mistral 5 Nano Unbound MXFP4_MOE | 2 | 763.79 | 45.07 | 171.61 | 174.46 | 50.41 |
-
-Qwen4 generation was 5.9% below the original tuned result of 133.05 tokens/s and close to the later control at 124.62 tokens/s. This comparison checks compatibility. A single run per model for Qwen4 and Muse cannot establish a speedup. See the [settings, changes from baseline and replay limits](docs/unified-m1.md#verified-build-at-128k).
-
-### Nano answer consistency at 128K
-
-**Both clean starts and both cached repeats now match the original 600-byte Nano answer.** The previous review fixed the order of GPU attention keys. This update also makes Nano's first long prefill batch independent of warm-up time under the default GPU settings. The [controlled comparison](docs/nano-cause.md) shows how each change affects the winning token.
-
-| Mistral 5 Nano Unbound, FP8 | Cold runs | Prefill tokens/s | Generation tokens/s | First token (s) | Wall (s) | Peak GiB |
-|---|---:|---:|---:|---:|---:|---:|
-| Original archive | 1 | 763.81 | 45.28 | 171.61 | 174.48 | 50.47 |
-| Ordered keys and aligned prefill | 2 | 763.79 | 45.07 | 171.61 | 174.46 | 50.41 |
-
-Median identical-prompt replay was **2.95 s** with 131,040 cached inputs. Both cold tests used the full 131,072-token prompt and 128 greedy outputs at a server capacity of 262,144. This is a review build.
-
-### Earlier Nano stability review at `b8b47c45`
-
-The first ordering review repeated its own FP8 answer but differed from both historical continuations. The prior unified build also repeated its own answer. These checks measure consistency on one prompt.
-
-| Nano Unbound | Cold runs | Prefill tokens/s | Generation tokens/s | Wall time | Peak memory |
-|---|---:|---:|---:|---:|---:|
-| Previous unified build, fresh control | 1 | 763.48 | 44.82 | 174.55 s | 50.47 GiB |
-| Review, FP8 default | 2 | 764.16 | 44.95 | 174.39 s | 50.41 GiB |
-| Review, BF16 experiment | 2 | 745.10 | 45.37 | 178.75 s | 51.65 GiB |
-
-FP8 cold speed was within 0.3% of the fresh control. **Identical FP8 repeats took 2.96 s** at the median, reusing 131,040 tokens. The previous build could not save the required replay state. BF16 took longer overall. Both modes kept the 262,144-token server capacity. See the [answer hashes, measurements, limitations and reproduction commands](docs/nano-stability.md).
-
-### Earlier unified 128K build at `c7b11372`
-
-**All three models ran on the same executable and two Metal libraries.** Qwen4 and Muse matched the archived output byte for byte. Percentages show the change from that model's historical Splash build.
-
-| Model | Build | Runs | Prefill tokens/s | Generation tokens/s | First token | Wall time | Peak engine memory |
-|---|---|---:|---:|---:|---:|---:|---:|
-| Qwen4-35B-A3B Unbound oQ45 | Splash M1 unified | 2 | 1,317.18 (-0.07%) | 124.51 (-6.42%) | 99.51 s | 100.59 s | 25.27 GiB |
-| Muse Glimmer 1.5 30B Q4_K | Splash M1 unified | 1 | 219.78 (+1.02%) | 55.76 (-0.18%) | 596.37 s | 598.70 s | 19.37 GiB |
-| Mistral 5 Nano 95B-A7B Unbound MXFP4_MOE | Splash M1 unified | 2 | 763.47 (-0.04%) | 44.87 (-0.92%) | 171.68 s | 174.55 s | 50.47 GiB |
-
-The original Qwen4 build also fell below its historical generation rate. In two fresh pairs, unified generation was 124.51 tokens/s against 124.62 on the original (-0.09%). Muse finished 6.10 seconds sooner in its single trial.
-
-**Initial Nano finding.** The fresh original Nano build reproduced the archive. Both unified runs agreed with each other and differed from the original. Each Nano trial recorded one failure to save replay state for a future turn. The cold responses were complete. That build could not verify cached follow-ups. The [new review](docs/nano-stability.md) tests replay separately.
-
-The [full comparison, build hashes and reproduction steps](docs/unified-m1.md) include the remaining native and installer test failures. This branch is a review candidate.
-
-### Historical 128K results
-
-The following measurements used the earlier, model-specific builds.
-
 | Model | Build | Runs | Prefill tokens/s | Generation tokens/s | Wall time | Peak engine memory |
 |---|---|---:|---:|---:|---:|---:|
 | Qwen4-35B-A3B Unbound oQ45 | Splash 1.8.2-m1 | 2 | 1,197.59 | 113.70 | 110.62 s | 24.69 GiB |
-| Qwen4-35B-A3B Unbound oQ45 | **Splash M1 (Qwen4 tuned)** | 2 | **1,318.09** | **133.05** | **100.45 s** | 25.27 GiB |
+| Qwen4-35B-A3B Unbound oQ45 | **M1 Ultra** | 2 | **1,318.09** | **133.05** | **100.45 s** | 25.27 GiB |
 | Muse Glimmer 1.5 30B Q4_K | llama.cpp Metal | 1 | 133.77 | 15.39 | 988.18 s | Unrecorded |
-| Muse Glimmer 1.5 30B Q4_K | **Splash M1 (Muse v6)** | 1 | **217.56** | **55.86** | **604.79 s** | 19.40 GiB |
-| Mistral 5 Nano 95B-A7B Unbound MXFP4_MOE | **Splash M1 (Nano)** | 1 | **763.81** | **45.28** | **174.48 s** | 50.47 GiB |
+| Muse Glimmer 1.5 30B Q4_K | **Splash v6** | 1 | **217.56** | **55.86** | **604.79 s** | 19.40 GiB |
+| Mistral 5 Nano 95B-A7B Unbound MXFP4_MOE | **Splash M1 Nano** | 1 | **763.81** | **45.28** | **174.48 s** | 50.47 GiB |
 
-**[Qwen4 at 128K](docs/m1-ultra.md)** finished 10.17 seconds sooner. Median prefill improved 10.06% and generation improved 17.02%. Time to first token fell from 109.45 to 99.44 seconds. Peak engine memory rose by 0.58 GiB. The second pair reversed the run order. All four answers matched byte for byte.
+**[Qwen4 at 128K](docs/m1-ultra.md)** finished 10.17 seconds sooner. In that four-run comparison, median prefill improved 10.06% and generation improved 17.02%. Later runs showed more variation in generation speed. Time to first token fell from 109.45 to 99.44 seconds. Peak engine memory rose by 0.58 GiB. The second pair reversed the run order. All four answers matched byte for byte.
 
 **[Muse Glimmer 1.5 at 128K](docs/muse-1.5.md)** finished 6 minutes 23 seconds sooner. Prefill throughput rose 62.64%. Each engine ran once. Splash used BF16 KV with DFlash and llama.cpp used F16 KV without DFlash. These measurements compare the complete configurations.
 
-**[Mistral 5 Nano Unbound at 128K](docs/mistral-5-nano.md)** returned its first token in 171.61 seconds using direct decoding without a draft model. The archived run used a dedicated Nano build. The unified candidate includes Nano support.
+**[Mistral 5 Nano Unbound at 128K](docs/mistral-5-nano.md)** returned its first token in 171.61 seconds in the original run. The [later Nano build](docs/nano-prefill-128k.md) returned it in 142.80 seconds. Both used direct decoding without a draft model.
+
+### Cache consistency standard for all three models
+
+Run the [128K replay check](docs/replay-128k.md) alongside cold benchmarks. Each model must reproduce its cold completion byte for byte on four RAM hits. Qwen4 and Muse must also match after a verified SSD restore. Nano supports RAM replay only. With the settings above, Qwen4 reuses 126,976 input tokens and recomputes 4,096. Muse and Nano reuse 131,040 and recompute 32.
+
+Historical [128K results with the first Qwen4 patch](docs/replay-128k-results.md) on an earlier unified build showed cold wall times within 0.4% of the previous unified benchmark. Qwen4 matched its cold answer on 10 of 10 replays and Nano on 4 of 4. Muse Glimmer 1.5 Q4_K matched on 0 of 5. The same discrepancy occurred on the unpatched build. All five Muse replays agreed with one another on both builds.
+
+**[Muse Glimmer 1.5 Uncensored Q4_K_S v6 at 128K](docs/replay-128k-results.md#muse-q4_k_s-at-128k)** matched its cold answer on all four RAM hits and the SSD restore in a separate test on the pre-patch unified engine. Each replay reused 131,040 tokens. This result covers one prompt and one checkpoint.
+
+### Qwen4 cache consistency at 128K
+
+The [first fix for issue #1](docs/qwen4-replay.md) produced one answer across two cold runs and 20 replays. It changed the cold answer, and the complete program failed its own test. The [replacement](docs/qwen4-preserve-cold.md) keeps cold prefill intact and recomputes one full chunk on replay. It reproduced the original 128-token answer on a cold request, four RAM hits and an SSD restore. Median RAM time increased from 1.11 s to 4.37 s and SSD time from 1.35 s to 4.70 s in that comparison.
+
+The [complete program check](docs/qwen4-preserve-cold.md#complete-program-check) matched the reviewed 1,509-token program in all six requests. The program passed its own tests and calculated all 71 station totals correctly. These longer replies are excluded from speed measurements.
+
+### Earlier unified results
+
+At [revision `59ff8c53`](docs/unified-m1.md#verified-build-at-128k), all three models reproduced their own archived answers on one executable and the same Metal libraries. That comparison used the original Muse Q4_K weights. The [Nano investigation](docs/nano-cause.md) explains how sparse key ordering and the opening prefill tile affected repeatability in the [earlier build](docs/nano-stability.md).
 
 ### Reproduce the 128K inputs
 
@@ -109,18 +135,18 @@ python3 dev/benchmarks/muse_station.py --size 128
 python3 dev/benchmarks/nano_station.py
 ```
 
-[Qwen4 setup and timings](docs/m1-ultra.md#reproduce-the-128k-input) · [Muse v6 build and timings](docs/muse-1.5.md#reproduce-the-128k-run) · [Nano setup and timings](docs/mistral-5-nano.md#reproduce-the-128k-run)
+For the settings above, use the [replay client](docs/replay-128k.md#run-one-model-at-a-time) or the [uncached Qwen4 and Muse example](docs/reply-128k.md#reproduce-the-request). The Qwen4 and Muse generators’ standalone `--run` modes check the [original Qwen4](docs/m1-ultra.md#reproduce-the-128k-input) and [original Muse](docs/muse-1.5.md#reproduce-the-128k-run) profiles.
 
 ### What changed
 
 - Process up to 4,096 Qwen4 target rows per prefill chunk while preserving DFlash2’s 2,048-token window. Split capture work at draft boundaries.
 - Use a 16-SIMD-group Gated DeltaNet path on eligible single-lane, 48-core verification steps. Other shapes retain the existing path.
 - Optimise selected Q4_K expert and Q8_0 projection kernels for GGUF models. The Unbound comparison uses MLX affine weights, so it does not measure GGUF-specific gains.
-- The Muse v6 path reuses unpacked weights, shares projection work between Metal and Accelerate, and uses smaller threadgroups for BF16 attention.
+- Muse v6 reuses unpacked weights, shares projection work between Metal and Accelerate, and uses smaller threadgroups for BF16 attention.
 
 ### Build and branches
 
-The `m1-ultra` branch carries the measured Qwen4 build. The `benchmarks/muse-1.5` branch preserves the Muse v6 source. Review branches hold experiments until their correctness and performance are established. The original `m1` branch preserves the source port at fork creation.
+Build this checkout once for all three models. The model-specific branches preserve the [reply measurements](docs/reply-128k.md) on [`qwen4-reply`](https://github.com/rbdbusuadv/splash-m1-ultra/tree/qwen4-reply) and [`muse-reply`](https://github.com/rbdbusuadv/splash-m1-ultra/tree/muse-reply). The [`qwen4-prefill` branch](https://github.com/rbdbusuadv/splash-m1-ultra/tree/qwen4-prefill) retains the earlier AF8G64 and two-row GDN build. The `benchmarks/muse-1.5` branch preserves the Muse v6 source and `m1` preserves the original port.
 
 Check the [source requirements](docs/README.md), then run `make -j4 all` from the repository root to build the native engine and Metal libraries. The packages and installer links in the inherited documentation below belong to their respective upstream projects. They do not install this branch's custom kernels.
 

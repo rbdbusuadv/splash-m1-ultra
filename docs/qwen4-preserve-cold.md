@@ -44,7 +44,7 @@ build/engine-tests/engine --filter checkpoints/testColdReplayProbeRefresh
 python3 -m unittest dev.tests.tools.test_replay_128k
 ```
 
-Set `SPLASH_QWEN4_REPLAY_COLD_CHUNK=1` on **both** starts of the isolated server. This branch replaces the previous `SPLASH_QWEN4_ALIGN_REPLAY` switch. Use `--verify-rows all --cached-states exact --max-concurrent-requests 1`, and enable persistent storage with an empty dedicated cache for each series. Check the startup message `Qwen4: cold chunk replay enabled`. The option applies to greedy text prompts. Sampling, image and scoring requests retain the default lookup policy.
+Set `SPLASH_QWEN4_REPLAY_COLD_CHUNK=1` on **both** starts of the isolated server. The switch is off by default. Use `--verify-rows all --cached-states exact --max-concurrent-requests 1`, and enable persistent storage with an empty dedicated cache for each series. Check the startup message `Qwen4: cold chunk replay enabled`. The option applies to greedy text prompts. Sampling, image and scoring requests retain the default lookup policy.
 
 Run these as separate series with a new server and a fresh cache between commands. During each SSD pause, restart on the same origin and keep that series’ cache.
 

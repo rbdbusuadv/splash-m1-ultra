@@ -1,5 +1,7 @@
 # One Splash M1 build for three models at 128K
 
+> Historical comparisons of `59ff8c53` and `c7b11372`. The [current settings](../README.md#settings-for-the-published-128k-runs) use full verification and exact cached states for Qwen4, the Q4_K_S v6 checkpoint for Muse and 2,048-row prefill for Nano.
+
 ## Verified build at 128K
 
 Revision `59ff8c53` runs all three models on the same [executable and Metal libraries](nano-cause.md#reproduction-and-limits). Four cold requests across the three models each reproduced their model’s original answer. The [Nano ordering investigation](nano-cause.md) explains what changed since the earlier comparison.
@@ -42,7 +44,7 @@ Nano supports replay while its process stays alive. The resident Nano engine rej
 | Muse Glimmer 1.5 30B Q4_K | Splash M1 unified | 1 | 219.78 (+1.02%) | 55.76 (-0.18%) | 596.37 s | 598.70 s | 19.37 GiB |
 | Mistral 5 Nano 95B-A7B Unbound MXFP4_MOE | Splash M1 unified | 2 | 763.47 (-0.04%) | 44.87 (-0.92%) | 171.68 s | 174.55 s | 50.47 GiB |
 
-Percentages compare the unified build with each model's [historical Splash result](../README.md#historical-128k-results). Each fresh process handled 131,072 uncached station tokens and 128 greedy outputs. The client set temperature to zero, ignored EOS and used a unique cache salt. All token counts were exact, with no truncation or prompt reuse. Generation spans the 127 intervals after the first token. First-token time includes server queueing. Wall time includes client overhead and excludes model loading and warm-up.
+Percentages compare the unified build with each model's [historical Splash result](../README.md#128k-context). Each fresh process handled 131,072 uncached station tokens and 128 greedy outputs. The client set temperature to zero, ignored EOS and used a unique cache salt. All token counts were exact, with no truncation or prompt reuse. Generation spans the 127 intervals after the first token. First-token time includes server queueing. Wall time includes client overhead and excludes model loading and warm-up.
 
 ## Qwen4 Unbound
 
