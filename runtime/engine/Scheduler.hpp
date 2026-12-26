@@ -334,7 +334,6 @@ private:
     uint32_t promptProcessed = 0;
     // Replanning a command does not count. A replay starts a new prefill.
     bool prefillStarted = false;
-    bool fromCache = false;
     // Set by suspendForResources: the request comes back through
     // resumeFromResources, never through resourcesReady.
     bool suspended = false;

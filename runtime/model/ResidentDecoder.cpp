@@ -1,6 +1,7 @@
 #include "model/ResidentDecoder.hpp"
 
 #include "AwakeClock.hpp"
+#include "StderrLine.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -222,7 +223,9 @@ struct ResidentDecoder::Sequence final {
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                                  bool aneEnabled, metal::AllocationAdmission admit)
     : backend_(backend), admit_(std::move(admit)), pages_(NemoChonkModel::pageCount(context)),
-      model_(backend, directory, NemoChonkModel::optionsForServing(context, aneEnabled)) {}
+      model_(backend, directory, NemoChonkModel::optionsForServing(context, aneEnabled, &backend.capabilities())) {
+  logLine("Nano prefill configured rows=", model_.options().maxChunkRows);
+}
 
 ResidentDecoder::~ResidentDecoder() = default;
 

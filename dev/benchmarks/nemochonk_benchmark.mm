@@ -18,7 +18,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -244,30 +243,6 @@ void phase(const std::string &name) {
   if (std::getchar() != 'g') throw std::runtime_error("VM monitor closed");
 }
 
-void checkOrdinary(NemoChonkModel &model, const std::string &benchPath) {
-  NSDictionary *prompts = loadJsonFile(benchPath);
-  if (std::getenv("SPLASH_NANO_FORCE_ORDINARY")) throw std::runtime_error("control already enabled");
-  for (const std::string size : {"2048", "6000"}) {
-    const auto ids = readTokenArray(prompts[[NSString stringWithUTF8String:size.c_str()]]);
-    phase("prepared-" + size);
-    model.reset();
-    (void)model.prefill(ids);
-    const auto source = model.logits();
-    if (source.size() != 262144 || !std::ranges::all_of(source, [](float f) { return std::isfinite(f); }))
-      throw std::runtime_error("bad prefill logits");
-    const std::vector<float> reference(source.begin(), source.end());
-    phase("ordinary-" + size);
-    if (setenv("SPLASH_NANO_FORCE_ORDINARY", "1", 1)) throw std::runtime_error("setting control");
-    model.reset();
-    (void)model.prefill(ids);
-    if (unsetenv("SPLASH_NANO_FORCE_ORDINARY")) throw std::runtime_error("clearing control");
-    if (std::memcmp(reference.data(), model.logits().data(), source.size_bytes()))
-      throw std::runtime_error("different ordinary and prepared logits at " + size);
-    std::printf("EXACT rows=%u tokens=%zu fp32=%zu mismatches=0\n", model.options().maxChunkRows,
-                ids.size(), source.size());
-  }
-}
-
 void runBenchmark(NemoChonkModel &model, const std::string &promptsPath, uint32_t repeats,
                   uint32_t nPredict, const std::string &outPath) {
   NSDictionary *prompts = loadJsonFile(promptsPath);
@@ -452,7 +427,7 @@ int main(int argc, char **argv) {
       }
 
       if (benchPath.empty() || opts.aneMixer || opts.aneFfn || opts.bf16Kv ||
-          !std::getenv("SPLASH_NANO_STREAM_EMBEDDINGS") || std::getenv("SPLASH_NANO_FORCE_ORDINARY"))
+          !std::getenv("SPLASH_NANO_STREAM_EMBEDDINGS"))
         throw std::runtime_error("expected streamed, prepared, GPU-only benchmark with a fixture");
       metal::MetalBackend backend(metallibPath, metal::kResidencyKeepAliveSeconds, metal::kCommandTimeoutSeconds,
                                   metal::MetalBackend::BusyResidency::RenewWithinBudget);
@@ -492,9 +467,6 @@ int main(int argc, char **argv) {
         }
         phase("profile");
         runProfile(backend, model, profPrompt);
-      }
-      if (std::getenv("SPLASH_NANO_COMPARE")) {
-        checkOrdinary(model, benchPath);
       }
       if (std::getenv("SPLASH_NANO_TIMING")) {
         const auto peak = backend.memoryStats();

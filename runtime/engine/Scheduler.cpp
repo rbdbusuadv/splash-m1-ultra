@@ -154,7 +154,6 @@ void Scheduler::resourcesReady(uint64_t id, uint32_t processed) {
     throw std::logic_error("suspended request requires resumeFromResources");
   }
   request.promptProcessed = processed;
-  request.fromCache = processed != 0;
   request.rowsCounted = processed;
   request.decodeStage = DecodeStage::Regular;
   request.phase =
@@ -188,7 +187,6 @@ void Scheduler::resumeFromResources(uint64_t id, uint32_t processed,
   request.rowsCounted = std::max(request.rowsCounted, processed) -
                         (request.promptProcessed - std::min(request.promptProcessed, processed));
   request.promptProcessed = processed;
-  request.fromCache = processed != 0;
   request.prefillStarted = false;
   request.spec.prefillTokens = replayTokens;
   request.phase = Phase::Prefill;
@@ -695,7 +693,7 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   // Start with the original command. Only extend a full isolated block,
   // stopping before any block that the resident decoder splits for capture.
   if (const uint32_t block = config_.limits.prefillBlockRows;
-      block && !group && !cut && !promotion && !leader.request->fromCache &&
+      block && !group && !cut && !promotion &&
       lanes.front().rows == block && leader.shape.nextCapture > leader.processed) {
     const uint32_t ceiling = std::min({unitRows, config_.limits.commandRows, leader.remaining(),
                                       leader.shape.rowCap, leader.shape.nextCapture - leader.processed});

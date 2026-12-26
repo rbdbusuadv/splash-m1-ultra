@@ -40,14 +40,21 @@ constexpr uint64_t kAutoContextReserve = 1ULL << 30;
 constexpr uint32_t kTokenWidth = 3072;
 constexpr uint32_t kTokenRowBytes = kTokenWidth / 32 * 34;
 constexpr uint64_t kTokenTableBytes = uint64_t{NemoChonkModel::vocabulary} * kTokenRowBytes;
-// The isolated streamed-embedding benchmark stages at most 2,048 rows.
-constexpr uint32_t kMaxTimingRows = 2048;
-constexpr uint64_t kTokenStageReserve = 8ULL << 20;
-static_assert(uint64_t{kMaxTimingRows} * kTokenRowBytes <= kTokenStageReserve);
+constexpr uint32_t kMaxPrefillRows = 2048;
+constexpr uint64_t kTokenStagePerBlock = 2ULL << 20;
+static_assert(uint64_t{NemoChonkModel::defaultChunkRows} * kTokenRowBytes <= kTokenStagePerBlock);
 
-uint32_t timingRows() noexcept {
-  const char *v = std::getenv("SPLASH_NANO_TIMING_ROWS");
-  if (v && std::string_view(v) == "2048") return 2048;
+// The 512-row base includes one block of scratch. On a 48-core M1 Ultra
+// streamed scratch grew by 180.82 MiB at 1024 and 575.43 MiB at 2048.
+// Round up per extra block, including its input staging in the allowance.
+constexpr uint64_t kExtraScratchPerBlock = 192ULL << 20;
+
+uint32_t prefillRows(bool aneEnabled, const DeviceCapabilities *device) noexcept {
+  if (aneEnabled || !device || device->appleGpuFamily != 7 || device->gpuCoreCount != 48 ||
+      device->deviceName != "Apple M1 Ultra")
+    return NemoChonkModel::defaultChunkRows;
+  const char *v = std::getenv("SPLASH_NANO_PREFILL_ROWS");
+  if (v && std::string_view(v) == "2048") return kMaxPrefillRows;
   if (v && std::string_view(v) == "1024") return 1024;
   return NemoChonkModel::defaultChunkRows;
 }
@@ -246,32 +253,37 @@ bool NemoChonkModel::bf16KvRequested() noexcept {
   return value && std::string_view(value) == "1";
 }
 
-uint64_t NemoChonkModel::requiredBytes(uint32_t context, bool aneEnabled) noexcept {
+uint64_t NemoChonkModel::requiredBytes(uint32_t context, bool aneEnabled,
+                                       const DeviceCapabilities &device) noexcept {
   const uint64_t pages = pageCount(context);
   const uint64_t positions = pages * kv::kPageTokens;
   const uint64_t kvBytes = pages * pageBytes(bf16KvRequested());
   const uint64_t scoreBytes = uint64_t{kScoreRows} * positions * sizeof(float);
-  const uint64_t saving = streamTokenRows() ? kTokenTableBytes - kTokenStageReserve : 0;
-  return (aneEnabled ? kBaseBytesAne : kBaseBytesGpu) - saving + kvBytes + scoreBytes;
+  const uint64_t saving = streamTokenRows() ? kTokenTableBytes - kTokenStagePerBlock : 0;
+  const uint32_t blocks = prefillRows(aneEnabled, &device) / defaultChunkRows;
+  return (aneEnabled ? kBaseBytesAne : kBaseBytesGpu) - saving + kvBytes + scoreBytes +
+         (blocks - 1) * kExtraScratchPerBlock;
 }
 
-uint32_t NemoChonkModel::autoContext(uint64_t budgetBytes, bool aneEnabled) noexcept {
+uint32_t NemoChonkModel::autoContext(uint64_t budgetBytes, bool aneEnabled,
+                                     const DeviceCapabilities &device) noexcept {
   constexpr std::array<uint32_t, 9> kCandidates{
       1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096};
   const uint64_t targetBudget = budgetBytes > kAutoContextReserve ? budgetBytes - kAutoContextReserve : budgetBytes;
   for (uint32_t ctx : kCandidates) {
-    if (requiredBytes(ctx, aneEnabled) <= targetBudget) return ctx;
+    if (requiredBytes(ctx, aneEnabled, device) <= targetBudget) return ctx;
   }
   return 4096;
 }
 
-NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEnabled) noexcept {
+NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEnabled,
+                                                   const DeviceCapabilities *device) noexcept {
   NemoChonkOptions opts;
   opts.bf16Kv = bf16KvRequested();
   opts.maxSeqLen = std::clamp(context, 1u, maximumContext);
-  opts.maxChunkRows = timingRows();
   opts.aneMixer = aneEnabled && !envDisables("SPLASH_ANE_MIXER");
   opts.aneFfn = aneEnabled && !envDisables("SPLASH_ANE_NEMO_FFN");
+  opts.maxChunkRows = prefillRows(opts.aneMixer || opts.aneFfn, device);
   return opts;
 }
 
@@ -384,7 +396,7 @@ NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesyst
       totalPages_(pageCount(options.maxSeqLen)),
       totalPositions_(totalPages_ * kv::kPageTokens),
       linearPrefill_(backend.capabilities(), options.int8Activations, ops::StepKind::Prefill, {},
-                     !options.aneMixer && !options.aneFfn && options.maxChunkRows <= kMaxTimingRows &&
+                     !options.aneMixer && !options.aneFfn && options.maxChunkRows <= kMaxPrefillRows &&
                              options.maxChunkRows >= defaultChunkRows && options.maxChunkRows % defaultChunkRows == 0
                          ? ops::NanoQ80::Prepare
                          : ops::NanoQ80::Ordinary),
@@ -523,7 +535,7 @@ void NemoChonkModel::loadWeights(const std::vector<std::filesystem::path> &ggufP
     if (streamTokenRows()) {
       if (tok.type != ggml::kQ8_0 || tok.rows() != vocabulary || tok.columns() != kTokenWidth ||
           config_.hidden != kTokenWidth || tok.bytes != kTokenTableBytes ||
-          options_.maxChunkRows > kMaxTimingRows)
+          options_.maxChunkRows > kMaxPrefillRows)
         throw std::runtime_error("Nano embedding streaming requires the 262144 x 3072 Q8_0 input table");
       auto source = reopenWeightSource(file.source(tok.file), WeightReads::Uncached);
       if (!source) throw std::runtime_error("Nano embedding file changed before streaming");
@@ -533,7 +545,7 @@ void NemoChonkModel::loadWeights(const std::vector<std::filesystem::path> &ggufP
       tokenStore_ = std::make_unique<SparseRowStore>(
           table, openRowReader(source),
           SparseRowStoreOptions{cache, std::make_shared<SsdReaders>(2), 0, options_.maxChunkRows});
-      logLine("Nano streaming Q8_0 input embeddings, up to ", options_.maxChunkRows, " rows per command");
+      logLine("Nano streaming Q8_0 input embeddings");
     } else {
       tokSlice = gp.addCopy(file, tok);
     }
@@ -1436,9 +1448,12 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
   // allow the residency heartbeat to keep all resident layer weights wired across them.
   command.renewResidency = useAneMixer || useAneFfn;
   metal::CommandTicket ticket = backend_.submitCommandAsync(command, std::move(completion));
-  // Count after submission, off the GPU critical path.
-  const auto count = std::ranges::count(graph.dispatches(), "gguf_q80_prepare", &metal::ComputeDispatch::pipelineName);
-  return NemoPendingCommand{std::move(ticket), rows, useAneMixer, useAneFfn, static_cast<uint32_t>(count)};
+  if (!reportedPrefill_ && rows == options_.maxChunkRows) {
+    reportedPrefill_ = true;
+    const auto count = std::ranges::count(graph.dispatches(), "gguf_q80_prepare", &metal::ComputeDispatch::pipelineName);
+    logLine("Nano prefill rows=", rows, " gguf_q80_prepare=", count);
+  }
+  return NemoPendingCommand{std::move(ticket), rows, useAneMixer, useAneFfn};
 }
 
 NemoChonkStepStats NemoChonkModel::finishChunk(NemoPendingCommand &pending) {
@@ -1450,12 +1465,6 @@ NemoChonkStepStats NemoChonkModel::finishChunk(NemoPendingCommand &pending) {
   }
   if (!okFfn) {
     throw std::runtime_error("NemoChonk ANE FFN failed: " + aneFfn_->reason());
-  }
-  if (pending.rows > 1) {
-    const double buffer = t.longestBufferSeconds > 0 ? t.longestBufferSeconds : t.gpuSeconds;
-    logLine("CHUNK pos=", position_, " rows=", pending.rows, " prepared=", pending.prepared,
-            " gpu_us=", std::llround(t.gpuSeconds * 1e6), " buffer_us=", std::llround(buffer * 1e6),
-            " control=", std::getenv("SPLASH_NANO_FORCE_ORDINARY") ? 1 : 0);
   }
   position_ += pending.rows;
   return {t.gpuSeconds, t.wallSeconds};

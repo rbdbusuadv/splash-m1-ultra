@@ -90,7 +90,6 @@ struct NemoPendingCommand final {
   uint32_t rows = 0;
   bool useAneMixer = false;
   bool useAneFfn = false;
-  uint32_t prepared = 0;
 };
 
 class NemoChonkModel final {
@@ -110,9 +109,12 @@ public:
     return 8ULL * kv::kPageTokens * (2ULL * (256u + 2u) + (128u + 1u));
   }
   [[nodiscard]] static bool bf16KvRequested() noexcept;
-  [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled) noexcept;
-  [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled) noexcept;
-  [[nodiscard]] static NemoChonkOptions optionsForServing(uint32_t context, bool aneEnabled) noexcept;
+  [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled,
+                                              const DeviceCapabilities &device) noexcept;
+  [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled,
+                                            const DeviceCapabilities &device) noexcept;
+  [[nodiscard]] static NemoChonkOptions optionsForServing(uint32_t context, bool aneEnabled,
+                                                          const DeviceCapabilities *device = nullptr) noexcept;
   [[nodiscard]] static std::vector<std::filesystem::path> findGgufsInDirectory(const std::filesystem::path &path);
   [[nodiscard]] static bool isNemoChonkDirectory(const std::filesystem::path &targetDir) noexcept;
   static void inspect(const std::filesystem::path &targetDir);
@@ -305,6 +307,7 @@ private:
   std::unique_ptr<ops::AneNemoMixer> aneMixer_;
   std::unique_ptr<ops::AneNemoFfn> aneFfn_;
 
+  bool reportedPrefill_ = false;
   uint32_t position_ = 0;
   uint64_t weightBytes_ = 0;
   uint64_t stateBytes_ = 0;

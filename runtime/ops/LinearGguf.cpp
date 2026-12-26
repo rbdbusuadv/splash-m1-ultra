@@ -15,7 +15,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdlib>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -703,7 +702,6 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     const uint64_t weightBytes = uint64_t{k} * s.outputSize * sizeof(uint16_t);
     const uint64_t inputBytes = uint64_t{k} * w.rows * sizeof(float);
     if ((((fullQ4K || fullQ80) && w.rows >= 1024) || nanoQ80) &&
-        (fullQ4K || !std::getenv("SPLASH_NANO_FORCE_ORDINARY")) &&
         colTiles >= 4 && colTiles % 4 == 0 && s.outputSize <= 19968 &&
         b.scratch.partials.sizeBytes() >= weightBytes + inputBytes) {
       const auto runGpu = [&](uint32_t columns) {

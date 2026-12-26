@@ -1999,8 +1999,8 @@ std::vector<uint32_t> nanoLayout(uint32_t prompt, uint32_t cached, std::span<con
     const uint32_t end = pos + rows;
     require(rows && end <= prompt && plan.items.front().promptOffset == pos, "bad Nano block range");
     if (rows > 512)
-      require(join && !cached && rows <= 2048 && rows % 512 == 0 && end <= boundary,
-              "joined a partial, cached or capture-cut block");
+      require(join && rows <= 2048 && rows % 512 == 0 && end <= boundary,
+              "joined a partial or capture-cut block");
     while (!captures.empty() && captures.front() <= end) {
       require(captures.front() > pos, "unordered capture");
       layout.push_back(captures.front() - pos);
@@ -2028,8 +2028,15 @@ void testNanoJoinedPrefill() {
     require(expanded == original, "joining changed the original Nano layout");
     if (!print) return;
     std::vector<uint32_t> expected{128};
-    expected.insert(expected.end(), prompt / 2048 - 1, 2048);
-    expected.insert(expected.end(), {1536, 352, 32});
+    if (!cached) {
+      expected.insert(expected.end(), prompt / 2048 - 1, 2048);
+      expected.insert(expected.end(), {1536, 352, 32});
+    } else if (prompt - cached == 6000) {
+      expected.insert(expected.end(), {2048, 2048, 1536, 224, 16});
+    } else {
+      expected.insert(expected.end(), 7, 2048);
+      expected.insert(expected.end(), {1024, 480, 32});
+    }
     require(joined == expected, "wrong joined Nano capture layout");
     std::printf("NANO_LAYOUT prompt=%u cached=%u capture=%u production=", prompt, cached, captures.front());
     const auto list = [](const auto &layout) {
@@ -2042,6 +2049,8 @@ void testNanoJoinedPrefill() {
   };
   for (uint32_t n = 1; n <= 10000; ++n) {
     check(n, 0, {});
+    check(n + 2048, 2048, {});
+    if (n > 32) check(n + 2048, 2048, std::array{2048 + (n - 1) / 32 * 32});
     const uint32_t capture = (n - 1) / 32 * 32;
     if (capture) {
       check(n, 0, std::array{capture});
@@ -2059,6 +2068,8 @@ void testNanoJoinedPrefill() {
   }
   for (uint32_t n : {2048u, 6144u, 16384u, 131072u})
     check(n, 0, std::array{n - 32}, 0, true);
+  for (uint32_t added : {6000u, 16000u})
+    check(2048 + added, 2048, std::array{2048 + (added - 1) / 32 * 32}, 0, true);
 }
 
 // Three warm-up tokens took 67 to 22,952 ms on the M1 Ultra. The old

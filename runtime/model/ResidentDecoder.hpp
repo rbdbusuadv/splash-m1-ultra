@@ -24,11 +24,13 @@ public:
 
   [[nodiscard]] static bool bf16KvRequested() noexcept { return NemoChonkModel::bf16KvRequested(); }
   [[nodiscard]] bool bf16Kv() const noexcept { return model_.options().bf16Kv; }
-  [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled) noexcept {
-    return NemoChonkModel::requiredBytes(context, aneEnabled);
+  [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled,
+                                              const DeviceCapabilities &device) noexcept {
+    return NemoChonkModel::requiredBytes(context, aneEnabled, device);
   }
-  [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled) noexcept {
-    return NemoChonkModel::autoContext(budgetBytes, aneEnabled);
+  [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled,
+                                            const DeviceCapabilities &device) noexcept {
+    return NemoChonkModel::autoContext(budgetBytes, aneEnabled, device);
   }
   [[nodiscard]] static bool aneRequested(bool neuralEngine) noexcept {
     const NemoChonkOptions opts = NemoChonkModel::optionsForServing(1, neuralEngine);
