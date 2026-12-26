@@ -1083,6 +1083,24 @@ void scratchBoundsRotated() {
   }
 }
 
+// A prefill subview must keep its parent plan, even for the one or two
+// output rows at the end. Independent one- and two-row plans stay on column.
+void eightRowQ4KViews() {
+  const Linear linear = gpu(7, 48);
+  const Projection p = blockProjection(6656, 6656, 1);
+  for (uint32_t rows : {1U, 2U}) {
+    const auto plain = linear.plan(p, rows, LinearEpilogue::None, nullptr);
+    require(plain.configuration().tile == LinearTile::GgufColumn && !plain.configuration().eightRowQ4k,
+            "independent one or two rows must use the column tile");
+    for (uint32_t parent = 3; parent <= 8; ++parent) {
+      const auto whole = linear.plan(p, parent, LinearEpilogue::None, nullptr);
+      const auto part = linear.plan(p, rows, LinearEpilogue::None, nullptr, parent);
+      require(whole.configuration().eightRowQ4k && part.configuration() == whole.configuration(),
+              "a short view must keep its Q4_K parent plan and K splits");
+    }
+  }
+}
+
 // The GGUF decode split rules are per-core laws, checked at every core count
 // (zero is the fallback), every family and a grid of widths, inputs, epilogues
 // and segment counts, in Q4_K and IQ4_XS (four and a half and four and a
@@ -2463,6 +2481,7 @@ void apple7PrefillSplitDispatch(metal::MetalBackend &backend) {
 int main(int argc, char **argv) {
   try {
     require(argc == 2, "usage: linear-plan <production.metallib|--cpu>");
+    eightRowQ4KViews();
     ggufPlans();
     matrixTileFamilies();
     scratchBoundsRotated();
