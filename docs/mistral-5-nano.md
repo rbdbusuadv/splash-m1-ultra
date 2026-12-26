@@ -1,6 +1,8 @@
 # Mistral 5 Nano Unbound at 128K on the M1 Ultra
 
-Splash processed **131,072 uncached input tokens at 763.81 tokens/s** and generated **128 tokens at 45.28 tokens/s**. The request took **174.48 seconds** on an Apple M1 Ultra with 48 GPU cores and 64 GiB of unified memory.
+This page preserves the first cold benchmark and its input generator. The [later Q8_0 and 2,048-row results](nano-prefill-128k.md) reached **917.85 input tokens/s** on the same prompt and include RAM replay checks.
+
+In the original run, Splash processed **131,072 uncached input tokens at 763.81 tokens/s** and generated **128 tokens at 45.28 tokens/s**. The request took **174.48 seconds** on an Apple M1 Ultra with 48 GPU cores and 64 GiB of unified memory.
 
 ## 128K measurements
 
@@ -19,7 +21,7 @@ Splash processed **131,072 uncached input tokens at 763.81 tokens/s** and genera
 
 **One cold run.** Nano decoded directly without a speculative draft. The generation rate covers the 127 intervals after the first token. Time to first token includes server queueing. Wall time includes client and transport overhead and excludes tokenisation, model loading and warm-up. This is a throughput baseline. It does not establish a speedup or measure answer quality.
 
-The engine processed the entire prompt and stopped at the requested output length. It reported one failure to save replay state for a future turn (`replay_state_publication_failures`). This request reused zero tokens. Cached follow-ups remain untested.
+The engine processed the entire prompt and stopped at the requested output length. It reported one failure to save replay state for a future turn (`replay_state_publication_failures`). This request reused zero tokens. The original benchmark did not test cached follow-ups.
 
 ## Conditions and limits
 

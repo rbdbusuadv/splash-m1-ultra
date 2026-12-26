@@ -17,6 +17,19 @@ Each row uses its own matched controls. The second comparison kept AF8G64 prepar
 
 [Measured source on `qwen4-prefill`](https://github.com/rbdbusuadv/splash-m1-ultra/tree/qwen4-prefill) · [Method and reproduction steps](docs/qwen4-prefill-128k.md) · [Per-request CSV](docs/qwen4-prefill-128k.csv)
 
+## Mistral 5 Nano prefill on the M1 Ultra at 128K
+
+Mistral 5 Nano 95B-A7B Unbound MXFP4_MOE processed **131,072 uncached tokens in 142.80 seconds** at **917.85 tokens/s** on the 48-core M1 Ultra with 64 GB of unified memory. Splash changed how it batches work and reuses unpacked weights. The model weights stayed the same.
+
+| Change | Before (tok/s) | After (tok/s) | Prefill gain | Time saved per prompt |
+|---|---:|---:|---:|---:|
+| Prepare eligible Q8_0 weights once per 512-row chunk | 763.68 | 804.85 | **+5.39%** | 8.78 s |
+| Join up to four 512-row blocks with preparation enabled | 804.66 | 917.85 | **+14.07%** | 20.09 s |
+
+The first row compares two cold runs per build. The second compares one run per installed build, with separate isolated checks. Joining blocks raised peak engine memory from 50.51 to 51.07 GiB. Generation held near 45.27 tokens/s. **All 40 completions** across both experiments matched the reference byte for byte, including 32 RAM replays.
+
+The measured Nano runtime is separate from this branch. [128K results, settings and limits](docs/nano-prefill-128k.md) · [Per-request CSV](docs/nano-prefill-128k.csv) · [Original baseline](docs/mistral-5-nano.md)
+
 ## M1 Ultra vs M1 Max at 128K
 
 Both Macs used the same Qwen4 revision in this earlier comparison, before AF8G64 preparation and the two-row scan. Each cold run used **131,072 uncached input tokens** and **128 greedy output tokens**. The prompt for each model was identical across Macs. Prefill measures prompt processing and decode measures generation, both in tokens per second. **TTFT** is time to first token, excluding model loading.
@@ -60,7 +73,7 @@ Wall time includes the request and response, excluding model load and warm-up. C
 
 **[Muse Glimmer 1.5 at 128K](docs/muse-1.5.md)** finished 6 minutes 23 seconds sooner. Prefill throughput rose 62.64%. Each engine ran once. Splash used BF16 KV with DFlash and llama.cpp used F16 KV without DFlash. These measurements compare the complete configurations.
 
-**[Mistral 5 Nano Unbound at 128K](docs/mistral-5-nano.md)** returned its first token in 171.61 seconds using direct decoding without a draft model. This branch includes the Nano benchmark client. Repeating the run requires a separate Nano-compatible build.
+**[Mistral 5 Nano Unbound at 128K](docs/mistral-5-nano.md)** returned its first token in 171.61 seconds in the original run. The [later Nano build](docs/nano-prefill-128k.md) returned it in 142.80 seconds. Both used direct decoding without a draft model.
 
 ### Cache consistency standard for all three models
 
