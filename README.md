@@ -2,6 +2,19 @@
 
 A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/splash) of [Inco’s Splash](https://github.com/incoai/splash), based on [PR #186](https://github.com/paperniuk/splash/pull/186).
 
+## Qwen4 and Muse reply speed at 128K
+
+On an M1 Ultra with 48 GPU cores and 64 GB of unified memory, Qwen4 generated **135.90 tokens/s** and Muse **52.57 tokens/s** after reading 131,072 uncached tokens. Both returned the same 128-token answer as their respective controls, byte for byte.
+
+| Model and measured source | Before (output tok/s) | After (output tok/s) | Generation gain | Prefill before → after (input tok/s) |
+|---|---:|---:|---:|---:|
+| [Qwen4-35B-A3B Unbound oQ45](https://github.com/rbdbusuadv/splash-m1-ultra/tree/qwen4-reply) | 125.26 | **135.90** | **+8.50%** | 1,420.20 → 1,419.31 |
+| [Muse Glimmer 1.5 30B Uncensored Q4_K_S v6](https://github.com/rbdbusuadv/splash-m1-ultra/tree/muse-reply) | 50.38 | **52.57** | **+4.36%** | 216.70 → 216.54 |
+
+Both builds group eight layers per Metal command buffer during decoding. Muse also uses eight-row Q4_K kernels that preserve the original rounding. **One matched 128K run per build** showed faster generation with unchanged draft acceptance and peak engine memory. Prefill and total request time changed by less than 0.1% in each pair.
+
+[Measurements and reproduction steps](docs/reply-128k.md) · [Per-request CSV](docs/reply-128k.csv)
+
 ## Qwen4 prefill on the M1 Ultra at 128K
 
 As of 25 December 2026, this fork delivered the [**fastest publicly documented full 128K cold prefill we found**](docs/qwen4-prefill-128k.md#public-comparison) for Qwen4-35B-A3B on an Apple M1 Ultra with 48 GPU cores and 64 GB of unified memory.
@@ -112,7 +125,9 @@ python3 dev/benchmarks/nano_station.py
 
 ### Build and branches
 
-The [`qwen4-prefill` branch](https://github.com/rbdbusuadv/splash-m1-ultra/tree/qwen4-prefill) carries the qualified AF8G64 and two-row GDN changes. The default `m1-ultra` branch retains the earlier Qwen4 runtime. The `benchmarks/muse-1.5` branch preserves the Muse v6 source. Review branches hold experiments until their correctness and performance are established. The original `m1` branch preserves the source port at fork creation.
+Use [`qwen4-reply`](https://github.com/rbdbusuadv/splash-m1-ultra/tree/qwen4-reply) for the updated Qwen4 runtime or [`muse-reply`](https://github.com/rbdbusuadv/splash-m1-ultra/tree/muse-reply) for the updated Muse runtime. Each branch points to the exact source used for its [128K comparison](docs/reply-128k.md).
+
+The [`qwen4-prefill` branch](https://github.com/rbdbusuadv/splash-m1-ultra/tree/qwen4-prefill) retains the earlier AF8G64 and two-row GDN build. The default `m1-ultra` branch retains the earlier Qwen4 runtime. The `benchmarks/muse-1.5` branch preserves the Muse v6 source. Review branches hold experiments until their correctness and performance are established. The original `m1` branch preserves the source port at fork creation.
 
 Check the [source requirements](docs/README.md), then run `make -j4 all` from the repository root to build the native engine and Metal libraries. The packages and installer links in the inherited documentation below belong to their respective upstream projects. They do not install this branch's custom kernels.
 
