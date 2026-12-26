@@ -281,13 +281,19 @@ void testResidentGaps() {
 
 void testResidentSafety() {
   ResidencyBusy b{.inFlight = true, .allocatedBytes = 51 * kGiB, .workingSetBytes = 54 * kGiB,
-                  .memoryPressure = true, .renew = true, .renewWithinBudget = true};
-  require(shouldRestResidencyHeartbeat(b, atSeconds(3), false), "renewed under pressure");
+                  .memoryPressure = true, .renewWithinBudget = true};
+  require(shouldRestResidencyHeartbeat(b, atSeconds(3), false), "renewed while busy under pressure");
+  b.inFlight = false;
+  require(!shouldRestResidencyHeartbeat(b, atSeconds(3), false), "rested while idle under pressure");
   b.memoryPressure = false;
   b.allocatedBytes = b.workingSetBytes + 1;
-  require(shouldRestResidencyHeartbeat(b, atSeconds(3), false), "renewed above the limit");
-  b.inFlight = b.renew = false;
-  require(shouldRestResidencyHeartbeat(b, atSeconds(3), false), "renewed while idle above the limit");
+  require(!shouldRestResidencyHeartbeat(b, atSeconds(3), false), "rested while idle above the limit");
+  b.inFlight = true;
+  require(shouldRestResidencyHeartbeat(b, atSeconds(3), false), "renewed while busy above the limit");
+  b.renew = true;
+  require(!shouldRestResidencyHeartbeat(b, atSeconds(3), false), "lost explicit command renewal");
+  b.memoryPressure = true;
+  require(shouldRestResidencyHeartbeat(b, atSeconds(3), false), "ignored pressure during command renewal");
 }
 
 void testAdaptiveDefault() {

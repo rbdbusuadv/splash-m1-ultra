@@ -83,10 +83,12 @@ struct ResidencyBusy final {
 [[nodiscard]] constexpr bool shouldRestResidencyHeartbeat(
     const ResidencyBusy &busy, AwakeClock::time_point now, bool usedSince) noexcept {
   // Keep resident weights wired through loading, commands and the gaps
-  // between them. Pressure and excess allocations override even ANE renewal.
-  if (busy.renewWithinBudget)
-    return busy.memoryPressure ||
-           (busy.workingSetBytes != 0 && busy.allocatedBytes > busy.workingSetBytes);
+  // between them. Under pressure or over budget, use the normal policy
+  // below so the heartbeat still requests residency once idle.
+  if (busy.renewWithinBudget && !busy.memoryPressure &&
+      (busy.workingSetBytes == 0 ||
+       busy.allocatedBytes <= busy.workingSetBytes))
+    return false;
   if (busy.renew && !busy.memoryPressure && !usedSince) return false;
   const bool nearWorkingSetLimit =
       busy.workingSetBytes > 0 &&

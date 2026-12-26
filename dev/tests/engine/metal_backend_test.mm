@@ -1251,10 +1251,12 @@ void allocationDoesNotRequestResidency(const std::string &metallibPath) {
 // kQuiet), and requests the set again once they stop (fork issues #128, #177).
 // On Apple9 and later it requests it as upstream does, which this test leaves
 // to the others.
-void heartbeatRestsWhileCommandsRun(const std::string &metallibPath) {
+void heartbeatRestsWhileCommandsRun(const std::string &metallibPath,
+        MetalBackend::BusyResidency policy = MetalBackend::BusyResidency::Adaptive) {
     constexpr auto kBusy = std::chrono::milliseconds(2500);
     ResidencyCalls calls;
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallibPath, kResidencyKeepAliveSeconds,
+                         splash::metal::kCommandTimeoutSeconds, policy);
     if (backend.capabilities().appleGpuFamily >= 9) {
         std::cout << "SKIP heartbeat rests while commands run: Apple9 or later\n";
         return;
@@ -1285,10 +1287,11 @@ void heartbeatRestsWhileCommandsRun(const std::string &metallibPath) {
                            " times while commands ran");
     require(*static_cast<uint32_t *>(used.contents()) == commands,
             "a command while the heartbeat rested produced the wrong result");
-    require(waitFor([&] { return calls.requests > before; }, std::chrono::seconds(3)),
-            "the heartbeat did not request the set again once commands stopped");
+    require(waitFor([&] { return calls.requests >= before + 2; }, std::chrono::seconds(4)),
+            "the heartbeat did not continue requesting residency once idle under pressure");
     require(calls.ends == 0, "the heartbeat ended residency within the keep-alive");
-    std::cout << "PASS heartbeat rests while commands run commands=" << commands << '\n';
+    std::cout << "PASS heartbeat rests while commands run commands=" << commands
+              << " busy=" << busy << " idle=" << calls.requests - before << '\n';
 }
 
 // On Apple7/8 a command longer than the keep-alive and the quiet period, as
@@ -4397,6 +4400,9 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"blockedHostStepRunnerStops", [] { (void)blockedHostStepRunnerStops(metallib); }},
         {"allocationDoesNotRequestResidency", [] { allocationDoesNotRequestResidency(metallib); }},
         {"heartbeatRestsWhileCommandsRun", [] { heartbeatRestsWhileCommandsRun(metallib); }},
+        {"residentHeartbeatUnderPressure", [] {
+            heartbeatRestsWhileCommandsRun(metallib, MetalBackend::BusyResidency::RenewWithinBudget);
+        }},
         {"longCommandKeepsResidency", [] { longCommandKeepsResidency(metallib); }},
         {"longCommandRenewsResidency", [] { longCommandKeepsResidency(metallib, true); }},
         {"heartbeatRestsAfterALongCommand", [] { heartbeatRestsAfterALongCommand(metallib); }},
