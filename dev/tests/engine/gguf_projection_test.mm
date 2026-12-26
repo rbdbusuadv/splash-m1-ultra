@@ -484,7 +484,7 @@ void checkValues(const Outcome &out, const Want &want, const Want &gate, const s
 // before the rounding; the padding columns, guards and counters stay as they were.
 void floatOutput(MetalBackend &backend, const Linear &linear, const LinearPlan &plan, const Projection &p,
                  const std::vector<uint16_t> &x, const Outcome &bf16, const Want &want, uint32_t covered,
-                 const std::string &label) {
+                 const std::string &label, std::vector<uint32_t> *bits = nullptr) {
   const uint32_t columns = plan.workload().matrix.outputSize;
   const Scratch scratch(backend, scratchSize(linear, plan, p));
   const Guarded input = bfloats(backend, x);
@@ -500,6 +500,13 @@ void floatOutput(MetalBackend &backend, const Linear &linear, const LinearPlan &
   // The active rows: a column tile plan's live rows, which it alone writes.
   const LinearWorkload w = plan.workload();
   const uint64_t active = uint64_t{w.rows} * columns;
+  if (bits) {
+    const std::string expected = plan.configuration().eightRowQ4k ? "gguf_decode_sgf_q4k_r8_a_f32"
+                                                                 : "gguf_decode_sgf_q4k_l1_a_f32";
+    if (std::ranges::none_of(graph.dispatches(), [&](const auto &d) { return d.pipelineName == expected; }))
+      fail(label + ": missing " + expected);
+    bits->assign(values, values + active);
+  }
   uint64_t wrong = 0;
   const uint64_t written = uint64_t{plan.configuration().mmaPrefill ? plan.storageRows() : w.rows} * columns;
   for (uint64_t i = 0; i < written; ++i) {
@@ -1377,6 +1384,63 @@ void registerOneGateUpPass(MetalBackend &backend, const Linear &linear) {
   section("register one-pass gate/up (Apple7/8): " + std::to_string(formats.size()) + " formats at 768x" +
           std::to_string(decodeInputs(false)) + ", 1-4 lanes, and Q4_K and MLX 4-bit at 17408x5120, 1 and 4 lanes, S 1-" +
           std::to_string(mostSplits) + ", bitwise the two passes");
+}
+
+// Apple7/8's Q4_K kernels of at most eight rows (LinearConfig::eightRowQ4k), at 3 to 8 rows and every K split: one
+// tensor into bf16 and fp32 rows, a fused projection and a one-pass gate/up. They give the register tile's bits.
+void eightRowQ4K(MetalBackend &backend, const Linear &linear) {
+  uint32_t runs = 0;
+  const auto check = [&](const Projection &p, const std::vector<const Tensor *> &parts, const Projection *gate,
+                         uint32_t K, const std::string &what) {
+    const uint32_t columns = p.outputSize, covered = segmentColumns(parts);
+    const std::vector<float> x = activations(Inputs::Dense, GGUF_TABLE16_ROWS, K);
+    const std::vector<Dot> dots = products(parts, columns, x, GGUF_TABLE16_ROWS);
+    const Want want = within(dots, false);
+    for (uint32_t rows = 1; rows <= 9; ++rows) {
+      const LinearWorkload w{{columns, K}, rows, gate ? LinearEpilogue::GateUp : LinearEpilogue::None};
+      if (linear.plan(w, p, gate).configuration().eightRowQ4k != (rows >= 3 && rows <= 8))
+        fail(what + ": wrong Q4_K selection at " + std::to_string(rows) + " rows");
+    }
+    for (const uint32_t splits : kSplits)
+      for (uint32_t rows = 3; rows <= 8; ++rows) {
+        if (K / 256 < splits) continue;
+        const LinearWorkload w{{columns, K}, rows, gate ? LinearEpilogue::GateUp : LinearEpilogue::None};
+        LinearConfig c = config(LinearTile::GgufRegister, splits);
+        c.oneGateUpPass = gate;
+        const LinearPlan tile = Linear::plan(w, c, FloatOutput::BFloat16);
+        c.eightRowQ4k = true;
+        const LinearPlan eight = Linear::plan(w, c, FloatOutput::BFloat16);
+        const std::string label =
+            what + " K=" + std::to_string(K) + " S=" + std::to_string(splits) + " rows " + std::to_string(rows);
+        const std::vector<uint16_t> input = storageRows(x, K, rows, eight.storageRows());
+        const Outcome a = run(backend, linear, tile, p, gate, input, {}, kPoisonNaN, covered, label + " tile"),
+                      b = run(backend, linear, eight, p, gate, input, {}, kPoisonFinite, covered, label);
+        const std::string op = gate ? "gu" : parts.size() == 1 ? "a" : "fused";
+        if (std::ranges::count(a.pipelines, "gguf_decode_sgf_q4k_l1_" + op) != 1 ||
+            std::ranges::count(b.pipelines, "gguf_decode_sgf_q4k_r8_" + op) != 1)
+          fail(label + ": unexpected register or eight-row dispatch");
+        if (!sameRows(a.output, 0, b.output, 0, rows, columns)) fail(label + ": differs from the register tile");
+        if (!gate) {
+          std::vector<uint32_t> oldBits, newBits;
+          const LinearPlan oldFloat = Linear::plan(w, tile.configuration(), FloatOutput::Float32);
+          const LinearPlan newFloat = Linear::plan(w, c, FloatOutput::Float32);
+          floatOutput(backend, linear, oldFloat, p, input, a, want, covered, label + " tile", &oldBits);
+          floatOutput(backend, linear, newFloat, p, input, b, want, covered, label, &newBits);
+          if (oldBits != newBits) fail(label + ": fp32 differs from the register tile");
+        }
+        ++runs;
+      }
+  };
+  for (const uint32_t K : {2048u, 6656u}) {
+    const Tensor a = tensor(backend, Q4K, 512, K), b = tensor(backend, Q4K, 256, K), c = tensor(backend, Q4K, 256, K);
+    check(projection({&a}, 512 + kPadding), {&a}, nullptr, K, "one");
+    check(projection({&a, &b, &c}, 1024 + kPadding), {&a, &b, &c}, nullptr, K, "fused");
+    const Tensor g = tensor(backend, Q4K, 512, K);
+    const Projection gate = projection({&g}, 512 + kPadding);
+    check(projection({&a}, 512 + kPadding), {&a}, &gate, K, "gate/up");
+  }
+  section("eight-row Q4_K (Apple7/8): " + std::to_string(runs) +
+          " plans, bitwise the register tile");
 }
 
 // ---------------------------------------------------------------- prefill
@@ -2908,7 +2972,7 @@ void gatherExtents(MetalBackend &backend) {
 }
 
 // GGUF_PROJECTION_ONLY=name[,name...] runs the sections of those names alone (register, staged, matrix, spread,
-// column, ordered, side-by-side, one-pass, prefill, int8, leading, row-views, split-visibility, narrow, float16, groups128,
+// column, ordered, side-by-side, one-pass, eight-row, prefill, int8, leading, row-views, split-visibility, narrow, float16, groups128,
 // gather): a long suite in calls of its own.
 bool wants(const char *name) {
   const char *only = std::getenv("GGUF_PROJECTION_ONLY");
@@ -2964,6 +3028,7 @@ int main(int argc, char **argv) {
         else
           for (const bool spread : {false, true}) oneGateUpPass(backend, linear, spread);
       }
+      if (wants("eight-row") && testedFormat(Q4K) && fp32RegisterTable) eightRowQ4K(backend, linear);
       if (wants("prefill")) prefill(backend, linear, 1024, tileFormats(LinearTile::GgufStaged));
       if (wants("int8")) {
         decodeInt8(backend, linear);

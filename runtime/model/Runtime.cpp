@@ -5033,6 +5033,13 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
     // So each prefill warmup also creates the pipelines of its chunk after the
     // longest history.
     impl_->prepareLongestPrefill(impl_->request(id), rows);
+    // Muse's longest chunks use prepared Q4_K weights. A shorter full
+    // tile can take the direct kernel instead. Prepare the 512-row graph
+    // once at startup without submitting another prefill.
+    const auto &device = impl_->backend.capabilities();
+    if (rows == impl_->geometry.prefillRows() && rows > 512 && device.appleGpuFamily == 7 &&
+        device.gpuCoreCount == 48 && std::holds_alternative<MuseGlimmerWeights>(impl_->model.target))
+      impl_->prepareLongestPrefill(impl_->request(id), 512);
     // No warmup encodes an image, as a prompt with one does: a model's first
     // image created its tower's pipelines while serving. So each prefill
     // warmup of a model with vision also creates, encoding none, those an

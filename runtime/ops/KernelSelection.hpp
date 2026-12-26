@@ -30,6 +30,8 @@ struct UnitFormats final {
   // kApple7AffineRegisterLaw, and keeps a pair of one in two passes past two table tiles (17408 x 5120 takes 2-4%
   // longer in one at three and four on an M1 Max).
   bool affine = false;
+  // All segments are Q4_K tensors, as required by LinearConfig::eightRowQ4k.
+  bool q4k = false;
   // The int8 decode tiles take every quantized segment: a rotated
   // projection's in a format they take (quant_decode_int8_format), over whose
   // rotated input one int8 scale per rotation block holds each row's values
