@@ -16,7 +16,7 @@
 namespace splash::metal {
 
 struct MetalBackend::Impl {};
-MetalBackend::MetalBackend(std::string, double, double)
+MetalBackend::MetalBackend(std::string, double, double, BusyResidency)
     : impl_(std::make_unique<Impl>()) {}
 MetalBackend::~MetalBackend() = default;
 MetalMemoryStats MetalBackend::memoryStats() const noexcept {
