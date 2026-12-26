@@ -225,6 +225,7 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
     : backend_(backend), admit_(std::move(admit)), pages_(NemoChonkModel::pageCount(context)),
       model_(backend, directory, NemoChonkModel::optionsForServing(context, aneEnabled, &backend.capabilities())) {
   logLine("Nano prefill configured rows=", model_.options().maxChunkRows);
+  model_.prepareServingPipelines();
 }
 
 ResidentDecoder::~ResidentDecoder() = default;

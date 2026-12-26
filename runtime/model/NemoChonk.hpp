@@ -126,6 +126,9 @@ public:
   NemoChonkModel &operator=(const NemoChonkModel &) = delete;
 
   [[nodiscard]] const NemoChonkConfig &config() const noexcept { return config_; }
+  // Compile the GPU-only serving graphs without submitting a command.
+  void prepareServingPipelines();
+
   [[nodiscard]] const NemoChonkOptions &options() const noexcept { return options_; }
   [[nodiscard]] uint32_t position() const noexcept { return position_; }
   [[nodiscard]] uint32_t length() const noexcept { return position_; }
@@ -226,6 +229,8 @@ private:
   void initAneFfn();
   void releaseAne();
   void restoreAne();
+  void encodeChunk(metal::CommandGraph &graph, uint32_t rows, uint32_t position, bool computeLogits,
+                   bool useAneMixer, bool useAneFfn, uint32_t argmaxAllowMask);
   void addShortcutMoe(metal::CommandGraph &graph, const LayerWeights &l, uint32_t rows) const;
   NemoChonkStepStats runChunk(std::span<const uint32_t> tokens, bool computeLogits);
   ops::PreparedInput addLinear(metal::CommandGraph &graph, const metal::MetalBuffer &input,

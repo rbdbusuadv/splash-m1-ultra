@@ -1146,49 +1146,29 @@ ops::PreparedInput NemoChonkModel::addLinear(metal::CommandGraph &graph, const m
   return lin.add(graph, std::move(bufs), proj, plan);
 }
 
-NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens, bool computeLogits,
-                                               std::span<const uint32_t> pages,
-                                               metal::CommandCompletion completion, uint32_t argmaxAllowMask) {
-  if (weightMemory_->released())
-    throw std::logic_error("NemoChonk command submitted while weights are released");
-  const uint32_t rows = static_cast<uint32_t>(tokens.size());
-  if (!rows || rows > options_.maxChunkRows)
-    throw std::invalid_argument("invalid NemoChonk chunk rows");
-  if (position_ + rows > options_.maxSeqLen)
-    throw std::runtime_error("NemoChonk sequence exceeds maxSeqLen");
-  for (uint32_t token : tokens) {
-    if (token >= config_.vocab) throw std::invalid_argument("NemoChonk token id outside vocabulary");
-  }
-  if (!pages.empty()) {
-    const size_t needed = (uint64_t{position_} + rows + kv::kPageTokens - 1) / kv::kPageTokens;
-    if (pages.size() < needed) throw std::invalid_argument("NemoChonk page table too short");
-    pages = pages.first(needed);
-    for (uint32_t p : pages) {
-      if (p >= totalPages_) throw std::invalid_argument("NemoChonk cache page out of range");
-    }
-    std::memcpy(pageTableBuf_.contents(), pages.data(), pages.size_bytes());
-  }
+void NemoChonkModel::prepareServingPipelines() {
+  const auto &device = backend_.capabilities();
+  if (options_.aneMixer || options_.aneFfn || device.appleGpuFamily != 7 || device.gpuCoreCount != 48) return;
 
-  if (tokenStore_) {
-    // Retain the native gather kernel. The store maps repeated token IDs to
-    // slots in this command's buffer and checks the open shard for changes.
-    const auto &staging = tokenEmbd_.rows().rows;
-    tokenStore_->stage(tokens, {static_cast<uint8_t *>(staging.contents()), staging.sizeBytes()},
-                       {static_cast<uint32_t *>(tokensBuf_.contents()), rows},
-                       rows == 1 ? SparseRowUse::Decode : SparseRowUse::Prefill);
-  } else {
-    std::memcpy(tokensBuf_.contents(), tokens.data(), tokens.size_bytes());
+  // Cover decode, short tails, opening and joined tiles. A full history
+  // includes the sparse indexer, which is absent on a short warm-up.
+  // Only compile pipelines. No token staging, state writes or GPU work.
+  for (uint32_t rows : {1u, 2u, 3u, 5u, 8u, 9u, 16u, 17u, 32u, 33u, 64u, 128u, 256u, 512u, 1024u, 1536u, 2048u}) {
+    if (rows > options_.maxChunkRows || rows > options_.maxSeqLen) continue;
+    metal::CommandGraph graph(1024);
+    encodeChunk(graph, rows, options_.maxSeqLen - rows, true, false, false, NEMO_ALLOW_ALL);
+    backend_.preparePipelines(graph.dispatches());
   }
+}
 
-  const bool useAneMixer = aneMixer_ && aneMixer_->offloads(rows) && aneMixer_->begin();
-  const bool useAneFfn = aneFfn_ && aneFfn_->offloads(rows) && aneFfn_->begin();
-  metal::CommandGraph graph((useAneMixer || useAneFfn) ? 2048 : 1024);
+void NemoChonkModel::encodeChunk(metal::CommandGraph &graph, uint32_t rows, uint32_t position, bool computeLogits,
+                                 bool useAneMixer, bool useAneFfn, uint32_t argmaxAllowMask) {
   const uint32_t H = config_.hidden;
   const uint32_t convChannels = config_.ssmHeads * (config_.ssmKeyDim +
                                                     config_.householder * (config_.ssmKeyDim + config_.ssmValDim));
   const uint32_t qkvgStride = convChannels + config_.ssmInner;
   const uint32_t dsaQkvStride = config_.attnHeads * config_.headDim + 2 * config_.headDim;
-  const uint32_t kvLen = position_ + rows;
+  const uint32_t kvLen = position + rows;
   const ops::Linear &lin = (rows == 1) ? linearDecode_ : linearPrefill_;
 
   try {
@@ -1264,7 +1244,7 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
         }
 
         const bool kvBf16 = options_.bf16Kv;
-        const NemoDsaWriteParams writeP{rows, position_, dsaQkvStride, config_.headDim, config_.idxDim, config_.lnEps};
+        const NemoDsaWriteParams writeP{rows, position, dsaQkvStride, config_.headDim, config_.idxDim, config_.lnEps};
         if (kvBf16) {
           ops::resident::addDsaWriteCacheBf16(graph, dsaQkv_, dsaIkRaw_, l.idxKNormW, l.idxKNormB, st.kCache,
                                               st.vCache, st.ikCache, pageTableBuf_, writeP);
@@ -1293,7 +1273,7 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
                 backend_.view(dsaIw_, uint64_t{rowOff} * iwRowBytes, uint64_t{subRows} * iwRowBytes);
             const metal::MetalBuffer subTopk =
                 backend_.view(dsaTopk_, uint64_t{rowOff} * topkRowBytes, uint64_t{subRows} * topkRowBytes);
-            const NemoDsaIndexerParams idxP{subRows, position_ + rowOff, kvLen, config_.idxTopK, config_.idxHeads,
+            const NemoDsaIndexerParams idxP{subRows, position + rowOff, kvLen, config_.idxTopK, config_.idxHeads,
                                             config_.idxDim, totalPositions_, 8, weightScale};
             if (kvBf16) {
               ops::resident::addDsaIndexerChunkBf16(graph, subIq, st.ikCache, subIw, dsaScores_, pageTableBuf_,
@@ -1309,7 +1289,7 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
         if (rows < kDsaDecodeRowCutoff) {
           const uint32_t effKeys = std::min(kvLen, config_.idxTopK);
           const uint32_t splits = std::clamp((effKeys + 15u) / 16u, 1u, kMaxDecodeSplits);
-          const NemoDsaMqaParams mqaP{rows, position_, kvLen, config_.idxTopK, config_.attnHeads,
+          const NemoDsaMqaParams mqaP{rows, position, kvLen, config_.idxTopK, config_.attnHeads,
                                       config_.headDim, dsaQkvStride, splits, attnScale};
           if (kvBf16) {
             ops::resident::addDsaMqaDecodeBf16(graph, dsaQkv_, st.kCache, st.vCache, dsaTopk_, dsaPartialM_,
@@ -1319,7 +1299,7 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
                                            dsaPartialM_, dsaPartialL_, dsaPartialO_, pageTableBuf_, dsaAttnOut_, mqaP);
           }
         } else {
-          const NemoDsaMqaParams mqaP{rows, position_, kvLen, config_.idxTopK, config_.attnHeads,
+          const NemoDsaMqaParams mqaP{rows, position, kvLen, config_.idxTopK, config_.attnHeads,
                                       config_.headDim, dsaQkvStride, 1, attnScale};
           if (kvBf16) {
             ops::resident::addDsaMqaPrefillBf16(graph, dsaQkv_, st.kCache, st.vCache, dsaTopk_, dsaAttnOut_,
@@ -1440,6 +1420,46 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
     if (useAneFfn) aneFfn_->cancelPending("exception while encoding NemoChonk command");
     throw;
   }
+}
+
+NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens, bool computeLogits,
+                                               std::span<const uint32_t> pages,
+                                               metal::CommandCompletion completion, uint32_t argmaxAllowMask) {
+  if (weightMemory_->released())
+    throw std::logic_error("NemoChonk command submitted while weights are released");
+  const uint32_t rows = static_cast<uint32_t>(tokens.size());
+  if (!rows || rows > options_.maxChunkRows)
+    throw std::invalid_argument("invalid NemoChonk chunk rows");
+  if (position_ + rows > options_.maxSeqLen)
+    throw std::runtime_error("NemoChonk sequence exceeds maxSeqLen");
+  for (uint32_t token : tokens) {
+    if (token >= config_.vocab) throw std::invalid_argument("NemoChonk token id outside vocabulary");
+  }
+  if (!pages.empty()) {
+    const size_t needed = (uint64_t{position_} + rows + kv::kPageTokens - 1) / kv::kPageTokens;
+    if (pages.size() < needed) throw std::invalid_argument("NemoChonk page table too short");
+    pages = pages.first(needed);
+    for (uint32_t p : pages) {
+      if (p >= totalPages_) throw std::invalid_argument("NemoChonk cache page out of range");
+    }
+    std::memcpy(pageTableBuf_.contents(), pages.data(), pages.size_bytes());
+  }
+
+  if (tokenStore_) {
+    // Retain the native gather kernel. The store maps repeated token IDs to
+    // slots in this command's buffer and checks the open shard for changes.
+    const auto &staging = tokenEmbd_.rows().rows;
+    tokenStore_->stage(tokens, {static_cast<uint8_t *>(staging.contents()), staging.sizeBytes()},
+                       {static_cast<uint32_t *>(tokensBuf_.contents()), rows},
+                       rows == 1 ? SparseRowUse::Decode : SparseRowUse::Prefill);
+  } else {
+    std::memcpy(tokensBuf_.contents(), tokens.data(), tokens.size_bytes());
+  }
+
+  const bool useAneMixer = aneMixer_ && aneMixer_->offloads(rows) && aneMixer_->begin();
+  const bool useAneFfn = aneFfn_ && aneFfn_->offloads(rows) && aneFfn_->begin();
+  metal::CommandGraph graph((useAneMixer || useAneFfn) ? 2048 : 1024);
+  encodeChunk(graph, rows, position_, computeLogits, useAneMixer, useAneFfn, argmaxAllowMask);
 
   if (useAneMixer && aneMixer_->hasJobs()) aneMixer_->enqueuePending();
   if (useAneFfn && aneFfn_->hasJobs()) aneFfn_->enqueuePending();
