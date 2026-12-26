@@ -458,6 +458,8 @@ enum class Int8Activations : uint8_t { Off, On };
 // verify blocks of its lanes, which take no int8 prefill path whatever their
 // rows (int8PrefillPaths, KernelSelection.cpp).
 enum class StepKind : uint8_t { Prefill, Decode };
+// Only the Nano prefill executor opts into its prepared Q8_0 projections.
+enum class NanoQ80 : uint8_t { Ordinary, Prepare };
 
 // What selection reads of a unit's formats (KernelSelection.hpp).
 struct UnitFormats;
@@ -488,7 +490,7 @@ class Linear final {
 public:
   // `taken`, where given, records the int8 paths its plans select.
   explicit Linear(const DeviceCapabilities &device, Int8Activations int8Activations, StepKind step,
-                  std::shared_ptr<Int8PathsTaken> taken = {}) noexcept;
+                  std::shared_ptr<Int8PathsTaken> taken = {}, NanoQ80 nanoQ80 = NanoQ80::Ordinary) noexcept;
   [[nodiscard]] const KernelCalibration &calibration() const noexcept { return calibration_; }
   [[nodiscard]] Int8Activations int8Activations() const noexcept { return int8Activations_; }
 
@@ -620,9 +622,11 @@ private:
                            const QuantizedSegment &segment, const LinearPlan &plan) const;
   // Apple7/8's MMA kernels (KernelCalibration::simdgroupMma).
   [[nodiscard]] bool mma() const noexcept { return calibration_.simdgroupMma; }
+  [[nodiscard]] bool prepareNanoQ80(uint32_t rows, uint32_t k, uint32_t n) const noexcept;
   KernelCalibration calibration_;
   Int8Activations int8Activations_;
   StepKind step_;
+  bool nanoQ80_;
   std::shared_ptr<Int8PathsTaken> taken_;
 };
 

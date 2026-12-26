@@ -374,7 +374,10 @@ NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesyst
       options_(options),
       totalPages_(pageCount(options.maxSeqLen)),
       totalPositions_(totalPages_ * kv::kPageTokens),
-      linearPrefill_(backend.capabilities(), options.int8Activations, ops::StepKind::Prefill),
+      linearPrefill_(backend.capabilities(), options.int8Activations, ops::StepKind::Prefill, {},
+                     !options.aneMixer && !options.aneFfn && options.maxChunkRows == defaultChunkRows
+                         ? ops::NanoQ80::Prepare
+                         : ops::NanoQ80::Ordinary),
       linearDecode_(backend.capabilities(), options.int8Activations, ops::StepKind::Decode),
       useMmaMoe_(backend.capabilities().isApple7Or8()) {
   loadWeights(findGgufsInDirectory(ggufPath));
@@ -1418,6 +1421,12 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
   // allow the residency heartbeat to keep all resident layer weights wired across them.
   command.renewResidency = useAneMixer || useAneFfn;
   metal::CommandTicket ticket = backend_.submitCommandAsync(command, std::move(completion));
+  // Report the submitted pipelines once, including any scratch fallback.
+  if (!reportedPrefill_ && rows == defaultChunkRows) {
+    reportedPrefill_ = true;
+    const auto count = std::ranges::count(graph.dispatches(), "gguf_q80_prepare", &metal::ComputeDispatch::pipelineName);
+    logLine("Nano prefill rows=", rows, " gguf_q80_prepare=", count);
+  }
   return NemoPendingCommand{std::move(ticket), rows, useAneMixer, useAneFfn};
 }
 

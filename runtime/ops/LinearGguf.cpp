@@ -693,12 +693,16 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
                           (k == 256 && s.outputSize == 8192 && n == 8192) ||
                           (k == 2048 && s.outputSize == 512 && n == 9216)) &&
                          plan.destination() == FloatOutput::BFloat16 && epilogue == 'a';
+    const bool nanoQ80 = prepareNanoQ80(w.rows, k, n) && s.formatId == GGUF_FMT_Q80 &&
+                         s.outputSize == n && !s.columnOffset && !p.planeInputs() && !p.rotation &&
+                         plan.destination() == FloatOutput::BFloat16 && w.epilogue == LinearEpilogue::None;
     // A full chunk reuses the expanded weights over all its row tiles.
     // Reuse the split-K workspace only in this unsplit branch. The regular
     // full-tile kernel still serves smaller segments and scratchless callers.
     const uint64_t weightBytes = uint64_t{k} * s.outputSize * sizeof(uint16_t);
     const uint64_t inputBytes = uint64_t{k} * w.rows * sizeof(float);
-    if ((fullQ4K || fullQ80) && w.rows >= 1024 && colTiles >= 4 && colTiles % 4 == 0 && s.outputSize <= 19968 &&
+    if ((((fullQ4K || fullQ80) && w.rows >= 1024) || nanoQ80) &&
+        colTiles >= 4 && colTiles % 4 == 0 && s.outputSize <= 19968 &&
         b.scratch.partials.sizeBytes() >= weightBytes + inputBytes) {
       const auto runGpu = [&](uint32_t columns) {
         const uint64_t bytes = uint64_t{k} * columns * sizeof(uint16_t);
@@ -706,7 +710,7 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
         const auto inputs = b.scratch.partials.view(bytes, inputBytes);
         graph.add("gguf_q4k_activations", {b.input, inputs}, params, {k / 32, w.rows / 32, 1},
                   {kMmaPrefillThreads, 1, 1});
-        graph.add(fullQ80 ? "gguf_q80_prepare" : "gguf_q4k_prepare", {s.plane0, s.meta, weights}, params,
+        graph.add(fullQ4K ? "gguf_q4k_prepare" : "gguf_q80_prepare", {s.plane0, s.meta, weights}, params,
                   {k / 32, columns / GGUF_TILE_COLUMNS, 1}, {GGUF_TILE_COLUMNS, 1, 1});
         std::vector<metal::MetalBuffer> packed{inputs, weights, b.output};
         if (epilogue == 'g') packed.push_back(epilogueInput(b, w.epilogue));
