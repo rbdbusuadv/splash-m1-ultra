@@ -329,7 +329,10 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   using namespace engine;
   auto &resources = config.resources;
   auto &core = config.nativeLoop.engine;
-  metal::MetalBackend backend(resources.metallibPath, resources.idleReleaseSeconds);
+  // Nano keeps all experts resident, including during the initial weight repacks.
+  metal::MetalBackend backend(resources.metallibPath, resources.idleReleaseSeconds,
+                              metal::kCommandTimeoutSeconds,
+                              metal::MetalBackend::BusyResidency::RenewWithinBudget);
   const auto &device = backend.capabilities();
   const auto physical = device.physicalMemoryBytes;
   const auto limit = EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes,

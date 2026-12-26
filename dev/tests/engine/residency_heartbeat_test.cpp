@@ -263,10 +263,51 @@ void testSubmissionBetweenSampleAndLockStillRests() {
           "heartbeat rested far from the limit without pressure on a concurrent use");
 }
 
+void testResidentLoading() {
+  ResidencyBusy b{.allocatedBytes = 51 * kGiB, .workingSetBytes = 54 * kGiB,
+                  .renewWithinBudget = true};
+  require(!shouldRestResidencyHeartbeat(b, atSeconds(1), false), "rested before the first repack");
+  b.inFlight = true;
+  require(!shouldRestResidencyHeartbeat(b, atSeconds(2), false), "rested during a weight repack");
+  require(!shouldRestResidencyHeartbeat(b, atSeconds(3), true), "rested on a racing submission");
+}
+
+void testResidentGaps() {
+  ResidencyBusy b{.completed = atSeconds(1), .allocatedBytes = 54 * kGiB,
+                  .workingSetBytes = 54 * kGiB, .renewWithinBudget = true};
+  require(!shouldRestResidencyHeartbeat(b, atMilliseconds(1500), false), "rested between commands");
+  require(!shouldRestResidencyHeartbeat(b, atSeconds(4), false), "rested while idle at the limit");
+}
+
+void testResidentSafety() {
+  ResidencyBusy b{.inFlight = true, .allocatedBytes = 51 * kGiB, .workingSetBytes = 54 * kGiB,
+                  .memoryPressure = true, .renew = true, .renewWithinBudget = true};
+  require(shouldRestResidencyHeartbeat(b, atSeconds(3), false), "renewed under pressure");
+  b.memoryPressure = false;
+  b.allocatedBytes = b.workingSetBytes + 1;
+  require(shouldRestResidencyHeartbeat(b, atSeconds(3), false), "renewed above the limit");
+  b.inFlight = b.renew = false;
+  require(shouldRestResidencyHeartbeat(b, atSeconds(3), false), "renewed while idle above the limit");
+}
+
+void testAdaptiveDefault() {
+  ResidencyBusy b{.inFlight = true, .allocatedBytes = 51 * kGiB, .workingSetBytes = 54 * kGiB};
+  require(shouldRestResidencyHeartbeat(b, atSeconds(3), false), "resident policy enabled by default");
+  b.renew = true;
+  require(!shouldRestResidencyHeartbeat(b, atSeconds(3), false), "lost command renewal");
+  require(shouldRestResidencyHeartbeat(b, atSeconds(3), true), "lost racing use protection");
+  b.memoryPressure = true;
+  require(shouldRestResidencyHeartbeat(b, atSeconds(3), false), "lost command pressure protection");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   static constexpr test::TestCase kTests[] = {
+      {"testResidentLoading", testResidentLoading},
+      {"testResidentGaps", testResidentGaps},
+      {"testResidentSafety", testResidentSafety},
+      {"testAdaptiveDefault", testAdaptiveDefault},
       {"testFarFromLimitRequestsDuringBackToBackCommands",
        testFarFromLimitRequestsDuringBackToBackCommands},
       {"testNearLimitRestsWhileBusyAndRequestsOnceQuiet",
