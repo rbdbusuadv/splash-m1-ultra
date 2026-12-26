@@ -752,7 +752,10 @@ protected:
         layers.addPrefillExperts(steps[at], index);
       }
       // Leave space for display work between long prefill layers on Apple7/8.
-      if (operators_.calibration().simdgroupMma && index + 1 < range.end) steps.front().graph.split();
+      // Decode groups eight layers per buffer to reduce submission gaps.
+      if (operators_.calibration().simdgroupMma && index + 1 < range.end &&
+          (!steps.front().decode || (index + 1) % 8 == 0))
+        steps.front().graph.split();
     }
     std::vector<metal::MetalBuffer> outputs;
     if (range.end != geometry_.layers) return outputs;
