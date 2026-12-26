@@ -225,15 +225,18 @@ bool sixteenRowLane(const ProjectionCalibration &p, uint64_t tiles, uint32_t bit
 // plans take it (a tensor's own plan of at most GGUF_COLUMN_ROWS rows runs
 // the column tile).
 LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind step, LinearWorkload w,
-                              const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
+                              const UnitFormats &unit, std::span<const UnitFormats> pairTensors, bool nanoPrefill) {
   const auto [n, k] = w.matrix;
   const ProjectionCalibration &p = calibration.projection;
   const uint32_t cores = calibration.cores;
   if (calibration.simdgroupMma && w.rows > kMaximumMmaStagedRows) {
     // Apple7/8 split K where the grid of 64-by-64 tiles is too small for the cores.
-    // Keep the original partition count and summation order when joining
-    // two 2,048-row M1 Ultra prefill chunks into a single target dispatch.
-    const auto tierRows = step == StepKind::Prefill && cores == 48 ? std::min(w.rows, 2048u) : w.rows;
+    // Preserve each model's K partitions when joining prefill blocks. Only
+    // the tier lookup uses the original height. Scratch and dispatch sizes
+    // continue to use all rows of the joined command.
+    const auto tierRows = step == StepKind::Prefill && cores == 48
+                              ? std::min(w.rows, nanoPrefill ? 512u : 2048u)
+                              : w.rows;
     const uint64_t grid = uint64_t{(tierRows + 63) / 64} * (n / GGUF_TILE_COLUMNS);
     const ProjectionCalibration::DecodePrefillSplits &decode = p.decodePrefillSplits;
     const bool decodeDeep = step == StepKind::Decode && !decode.tiers.empty() && k >= decode.minInputs &&
@@ -294,7 +297,7 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
       (gateUp ? w.rows > GGUF_COLUMN_ROWS && !pairTensors.empty() &&
                     std::all_of(pairTensors.begin(), pairTensors.end(),
                                 [&](const UnitFormats &tensor) {
-                                  return stagedProjection(calibration, step, {w.matrix, w.rows}, tensor, {})
+                                  return stagedProjection(calibration, step, {w.matrix, w.rows}, tensor, {}, nanoPrefill)
                                       .sixteenRows;
                                 })
               : sixteenRowLane(p, n / GGUF_TILE_COLUMNS, unit.weightBits16, cores));
@@ -311,7 +314,7 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
 // the register or staged tile (stagedProjection), a plan of more rows than one
 // staged tile holds the staged tile's two row groups.
 LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step, LinearWorkload w,
-                            const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
+                            const UnitFormats &unit, std::span<const UnitFormats> pairTensors, bool nanoPrefill = false) {
   const auto [n, k] = w.matrix;
   const ProjectionCalibration &p = calibration.projection;
   const uint32_t cores = calibration.cores;
@@ -333,7 +336,7 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   if (p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes)
     return {.tile = LinearTile::GgufMatrix,
             .splits = matrixSplits(*p.matrixSplits, n, k, unit.weightBits16, calibration.memoryBytesPerSecond)};
-  return stagedProjection(calibration, step, w, unit, pairTensors);
+  return stagedProjection(calibration, step, w, unit, pairTensors, nanoPrefill);
 }
 
 // Whether `step`'s plans take the int8 prefill paths, the int8 prefill tile
@@ -469,8 +472,9 @@ uint32_t decodePassRows(const KernelCalibration &calibration, StepKind step, Lin
 // plan runs the int8 decode tiles where they take the unit and its plan
 // (decodeInt8), at the plan's storage rows, splits and passes.
 LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activations int8Activations, StepKind step,
-                              LinearWorkload w, const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
-  LinearConfig config = bf16Projection(calibration, step, w, unit, pairTensors);
+                              LinearWorkload w, const UnitFormats &unit, std::span<const UnitFormats> pairTensors,
+                              bool nanoPrefill) {
+  LinearConfig config = bf16Projection(calibration, step, w, unit, pairTensors, nanoPrefill);
   if (int8Activations == Int8Activations::Off) return config;
   if (w.rows > decodeTileRows(calibration.projection, step) && int8PrefillPaths(calibration, int8Activations, step) &&
       unit.prefillInt8Takes)

@@ -329,13 +329,16 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   using namespace engine;
   auto &resources = config.resources;
   auto &core = config.nativeLoop.engine;
-  metal::MetalBackend backend(resources.metallibPath, resources.idleReleaseSeconds);
+  // Nano keeps all experts resident, including during the initial weight repacks.
+  metal::MetalBackend backend(resources.metallibPath, resources.idleReleaseSeconds,
+                              metal::kCommandTimeoutSeconds,
+                              metal::MetalBackend::BusyResidency::RenewWithinBudget);
   const auto &device = backend.capabilities();
   const auto physical = device.physicalMemoryBytes;
   const auto limit = EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes,
                                                          resources.maximumMemoryBytes, physical);
   const bool aneEnabled = ResidentModel::aneRequested(resources.aneFfn.enabled);
-  const uint32_t context = core.maxContext ? core.maxContext : ResidentModel::autoContext(limit, aneEnabled);
+  const uint32_t context = core.maxContext ? core.maxContext : ResidentModel::autoContext(limit, aneEnabled, device);
   core.maxContext = context;
   core.maxImagePatches = 0;
   logLine("Resident target: context " + std::to_string(context) + " tokens, KV " +
@@ -350,7 +353,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
   {
     MemoryGovernor::Scope start(governor, claim);
-    const auto bytes = ResidentModel::requiredBytes(context, aneEnabled);
+    const auto bytes = ResidentModel::requiredBytes(context, aneEnabled, device);
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, aneEnabled, admit);
     });

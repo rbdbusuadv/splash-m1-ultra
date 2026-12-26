@@ -52,6 +52,9 @@ struct CommandLimits final {
   // Start a long, isolated prefill with one aligned tile
   // so the previous request's timing cannot select its first tile.
   bool startPrefillAtAlignment = false;
+  // A single-lane target may join adjacent full prefill blocks up to commandRows.
+  // Keep opening, capture and tail cuts at the original block size. Zero disables joining.
+  uint32_t prefillBlockRows = 0;
   bool operator==(const CommandLimits &) const = default;
 };
 

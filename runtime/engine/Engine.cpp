@@ -1959,7 +1959,10 @@ std::vector<LaneShape> Engine::laneShapes(std::span<const PrefillAdmission> cand
                         .gainsIndexPages = gainsIndexPages(active.kvMode, scheduler_.promptProcessed(id)),
                         .rowCap = active.rowCap.value_or(std::numeric_limits<uint32_t>::max()),
                         .spill = spills(active.kvMode) || cache_.holdsIndexPages(id),
-                        .ended = active.pendingEnd.has_value()});
+                        .ended = active.pendingEnd.has_value(),
+                        .nextCapture = active.stateBoundaryCursor < active.stateBoundaries.size()
+                                           ? active.stateBoundaries[active.stateBoundaryCursor].tokens
+                                           : std::numeric_limits<uint32_t>::max()});
   for (const PrefillAdmission &candidate : candidates) {
     const Request &active = requests_.at(candidate.requestId);
     const KvMode mode = placement(active);

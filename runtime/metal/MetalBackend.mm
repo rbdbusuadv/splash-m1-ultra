@@ -2813,7 +2813,7 @@ CommandTiming CommandTicket::wait() {
 }
 
 MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSeconds,
-                           double commandTimeoutSeconds)
+                           double commandTimeoutSeconds, BusyResidency busyResidency)
     : impl_(std::make_unique<Impl>(commandTimeoutSeconds)) {
     @autoreleasepool {
         if (metallibPath.empty()) {
@@ -2865,7 +2865,7 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
         if (impl_->capabilities.isApple7Or8()) {
             impl_->asyncState->tracksSubmission = true;
             const uint64_t workingSetBytes = impl_->capabilities.recommendedMaxWorkingSetBytes;
-            busy = [state = impl_->asyncState, accounting = impl_->accounting, workingSetBytes] {
+            busy = [state = impl_->asyncState, accounting = impl_->accounting, workingSetBytes, busyResidency] {
                 // In flight first: a command seen done has its completion stored.
                 Residency::Busy now;
                 const auto submission = state->submission.load(std::memory_order_acquire);
@@ -2880,6 +2880,7 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
                     accounting->allocatedBytes.load(std::memory_order_relaxed),
                     state->deviceCurrentAllocatedBytes.load(std::memory_order_relaxed));
                 now.workingSetBytes = workingSetBytes;
+                now.renewWithinBudget = busyResidency == BusyResidency::RenewWithinBudget;
                 now.memoryPressure = systemMemoryPressure();
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
                 if (const int forced = state->forcedResidencyPressure.load(std::memory_order_relaxed);

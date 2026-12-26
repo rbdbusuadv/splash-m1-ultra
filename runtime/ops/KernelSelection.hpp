@@ -82,7 +82,7 @@ struct SplitChoice final {
 // decide its 16-row tile; none, it runs none.
 [[nodiscard]] LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activations int8Activations,
                                             StepKind step, LinearWorkload workload, const UnitFormats &unit,
-                                            std::span<const UnitFormats> pairTensors = {});
+                                            std::span<const UnitFormats> pairTensors = {}, bool nanoPrefill = false);
 // The most rows of a decode step that Apple7/8 run as two plans where the
 // register tile takes the unit (decodePassRows).
 inline constexpr uint32_t kApple7DecodePassRows = 56;

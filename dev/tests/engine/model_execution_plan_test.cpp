@@ -1,6 +1,7 @@
 #include "TestChecks.hpp"
 #include "TestDrafts.hpp"
 #include "TestModel.hpp"
+#include "engine/Scheduler.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/QwenTargetLoader.hpp"
@@ -814,6 +815,50 @@ void checkQwen4UltraArenas() {
           "Qwen4-35B-A3B Apple7 arena sizes changed");
 }
 
+// Drive the scheduler with the actual single-lane Apple7 geometry and layer
+// pair counts. Compare every prefill offset and length with 53cfb876, not
+// just the maximum size of a command.
+void checkPromptLayout(const model::RuntimeGeometry &geometry, uint32_t cached, uint32_t added,
+                       uint32_t cut, const std::vector<uint32_t> &expected) {
+  struct Work final : model::PrefillWorkSource {
+    explicit Work(const model::QwenTargetGeometry &target) : target(target) {}
+    const model::QwenTargetGeometry &target;
+    model::CommandWork prefillWork(std::span<const model::PrefillLane> lanes, uint32_t first,
+                                    uint32_t passes) const override {
+      return model::prefillCommandWork(target, lanes, first, passes);
+    }
+  } work(geometry.target);
+  const auto limits = model::commandLimits(geometry, 0);
+  require(limits.prefillBlockRows == 0, "Nano joining enabled on another model");
+  engine::Scheduler scheduler({.limits = limits,
+                               .isolatedBoundMilliseconds = engine::kDefaultPrefillCommandMilliseconds,
+                               .isolatedBuffers = geometry.target.kvLayout.attentionLayers,
+                               .tailAlignment = 128,
+                               .contendedFloorRows = engine::defaultContendedFloorRows(7)}, work);
+  const uint32_t end = cached + added;
+  scheduler.submit({.id = 1, .prefillTokens = end});
+  scheduler.resourcesReady(1, cached);
+  uint32_t pos = cached;
+  for (uint32_t rows : expected) {
+    // A capture which forces a replan at rowCap, then an ordinary
+    // replay boundary that the runtime may capture inside a command.
+    engine::LaneShape lane{.requestId = 1};
+    if (cut && pos < cached + cut) lane.rowCap = cached + cut - pos;
+    lane.nextCapture = cut && pos < cached + cut ? cached + cut : (end - 1) / 32 * 32;
+    engine::PlanInputs in{};
+    in.shapes = {&lane, 1};
+    const auto plan = scheduler.next(in);
+    require(plan && plan->kind == WorkKind::Prefill && plan->passes == 1 && plan->items.size() == 1 &&
+                plan->items.front().promptOffset == pos && plan->items.front().tokenCount == rows,
+            "production prompt layout changed at " + std::to_string(pos) + " of " + std::to_string(end));
+    scheduler.commit(*plan, in);
+    const engine::StepResult result{1, rows};
+    scheduler.complete(*plan, {&result, 1}, {.wallMilliseconds = double(rows)}, 0);
+    pos += rows;
+  }
+  require(pos == end && scheduler.promptProcessed(1) == end, "incomplete prefill layout");
+}
+
 void checkUnifiedPrefill() {
   const auto muse = loadedModel<model::MuseGlimmerWeights>();
   const auto qwen = loadedModel<model::Qwen4ExpWeights>(model::kQwen4_35BLayout, test::qwen4_35bDraft());
@@ -829,6 +874,15 @@ void checkUnifiedPrefill() {
   const auto plain = geometry(muse, 1);
   setenv(name, "1", 1);
   const auto accelerated = geometry(muse, 1);
+  const auto nvfp4 = geometry(qwen, 1, kv::Format::Nvfp4);
+  checkPromptLayout(nvfp4, 0, 10000, 0, {4096, 4096, 1792, 16});
+  checkPromptLayout(accelerated, 0, 10000, 0, {2048, 2048, 2048, 2048, 1792, 16});
+  checkPromptLayout(nvfp4, 2048, 6000, 0, {4096, 1904});
+  checkPromptLayout(accelerated, 2048, 6000, 0, {2048, 2048, 1904});
+  checkPromptLayout(nvfp4, 2048, 9233, 1024, {1024, 4096, 4096, 17});
+  checkPromptLayout(accelerated, 2048, 9233, 1024, {1024, 2048, 2048, 2048, 2048, 17});
+  checkPromptLayout(nvfp4, 0, 131072, 0, std::vector<uint32_t>(32, 4096));
+  checkPromptLayout(accelerated, 0, 131072, 0, std::vector<uint32_t>(64, 2048));
   require(model::commandLimits(plain, 0).commandRows == model::kPrefillRows &&
               model::commandLimits(geometry(muse, 2), 0).commandRows == model::kPrefillRows &&
               model::commandLimits(geometry(muse, 1, kv::Format::Fp8Full), 0).commandRows == model::kPrefillRows &&

@@ -66,6 +66,7 @@ struct ResidencyBusy final {
   uint64_t workingSetBytes = 0;
   bool memoryPressure = false;
   bool renew = false;
+  bool renewWithinBudget = false;
 };
 
 // Whether an Apple7/8 residency heartbeat rests instead of calling
@@ -73,7 +74,7 @@ struct ResidencyBusy final {
 // use() ran between the sample of `busy` and the beat's lock, covering a
 // submission the sample may have missed (fork issue #136).
 //
-// Returns true only when memory is near the GPU's working set limit (at or
+// By default the heartbeat rests near the GPU's working set limit (at or
 // above 3/4 of workingSetBytes) or macOS reports memory pressure, and the
 // backend is busy (a command is in flight, one completed within
 // kResidencyQuiet, or a use raced the sample). Far from the limit without
@@ -81,6 +82,14 @@ struct ResidencyBusy final {
 // requests residency as upstream does.
 [[nodiscard]] constexpr bool shouldRestResidencyHeartbeat(
     const ResidencyBusy &busy, AwakeClock::time_point now, bool usedSince) noexcept {
+  // Keep resident weights wired through loading, commands and the gaps
+  // between them. Under pressure or over budget, use the normal policy
+  // below so the heartbeat still requests residency once idle.
+  if (busy.renewWithinBudget && !busy.memoryPressure &&
+      (busy.workingSetBytes == 0 ||
+       busy.allocatedBytes <= busy.workingSetBytes))
+    return false;
+  if (busy.renew && !busy.memoryPressure && !usedSince) return false;
   const bool nearWorkingSetLimit =
       busy.workingSetBytes > 0 &&
       static_cast<unsigned __int128>(busy.allocatedBytes) * kResidencyRestDenominator >=
@@ -224,7 +233,7 @@ private:
       rest = busy_ && shouldRestResidencyHeartbeat(busy, now, usedSince);
     }
     if (!lapsed) {
-      if (!rest || (busy.renew && !busy.memoryPressure && !usedSince)) [set_ requestResidency];
+      if (!rest) [set_ requestResidency];
       return;
     }
     dispatch_source_set_timer(heartbeat_, DISPATCH_TIME_FOREVER, 0, 0);

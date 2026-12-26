@@ -15,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <initializer_list>
 #include <limits>
@@ -1974,6 +1975,103 @@ void testIsolatedPrefillStaysWithinItsBound() {
           "the snapshot did not report the isolated bound");
 }
 
+// Run the scheduler with the resident decoder's limits. Record the calls to
+// submitChunk, including the split it makes inside a block for each capture.
+std::vector<uint32_t> nanoLayout(uint32_t prompt, uint32_t cached, std::span<const uint32_t> captures,
+                                 bool join, double warmup = 0) {
+  SchedulerConfig config{.limits = {.commandRows = join ? 2048u : 512u, .lanes = 1,
+                                    .startPrefillAtAlignment = true, .prefillBlockRows = join ? 512u : 0u},
+                         .isolatedBoundMilliseconds = kDefaultPrefillCommandMilliseconds,
+                         .isolatedBuffers = join ? 4u : 2u,
+                         .tailAlignment = 128,
+                         .contendedFloorRows = 256};
+  Sim sim(test::kDense27B, config);
+  if (warmup) measureACommand(sim, 1, 3, warmup);
+  sim.lane(2, cached, prompt - cached);
+  sim.shapes.push_back({.requestId = 2});
+  std::vector<uint32_t> layout;
+  uint32_t pos = cached;
+  while (pos < prompt) {
+    auto &boundary = sim.shapes.front().nextCapture;
+    boundary = captures.empty() ? std::numeric_limits<uint32_t>::max() : captures.front();
+    const auto plan = sim.plan();
+    const uint32_t rows = rowsOf(plan);
+    const uint32_t end = pos + rows;
+    require(rows && end <= prompt && plan.items.front().promptOffset == pos, "bad Nano block range");
+    if (rows > 512)
+      require(join && rows <= 2048 && rows % 512 == 0 && end <= boundary,
+              "joined a partial or capture-cut block");
+    while (!captures.empty() && captures.front() <= end) {
+      require(captures.front() > pos, "unordered capture");
+      layout.push_back(captures.front() - pos);
+      pos = captures.front();
+      captures = captures.subspan(1);
+    }
+    if (pos < end) layout.push_back(end - pos);
+    pos = end;
+    completePrefill(sim, plan, {.wallMilliseconds = 1.25 * rows});
+  }
+  require(captures.empty(), "missed capture");
+  return layout;
+}
+
+void testNanoJoinedPrefill() {
+  const auto check = [](uint32_t prompt, uint32_t cached, std::span<const uint32_t> captures,
+                        double warmup = 0, bool print = false) {
+    const auto original = nanoLayout(prompt, cached, captures, false, warmup);
+    const auto joined = nanoLayout(prompt, cached, captures, true, warmup);
+    std::vector<uint32_t> expanded;
+    for (uint32_t rows : joined) {
+      if (rows > 512) expanded.insert(expanded.end(), rows / 512, 512);
+      else expanded.push_back(rows);
+    }
+    require(expanded == original, "joining changed the original Nano layout");
+    if (!print) return;
+    std::vector<uint32_t> expected{128};
+    if (!cached) {
+      expected.insert(expected.end(), prompt / 2048 - 1, 2048);
+      expected.insert(expected.end(), {1536, 352, 32});
+    } else if (prompt - cached == 6000) {
+      expected.insert(expected.end(), {2048, 2048, 1536, 224, 16});
+    } else {
+      expected.insert(expected.end(), 7, 2048);
+      expected.insert(expected.end(), {1024, 480, 32});
+    }
+    require(joined == expected, "wrong joined Nano capture layout");
+    std::printf("NANO_LAYOUT prompt=%u cached=%u capture=%u production=", prompt, cached, captures.front());
+    const auto list = [](const auto &layout) {
+      for (size_t i = 0; i < layout.size(); ++i) std::printf("%s%u", i ? "," : "", layout[i]);
+    };
+    list(original);
+    std::printf(" joined=");
+    list(joined);
+    std::printf("\n");
+  };
+  for (uint32_t n = 1; n <= 10000; ++n) {
+    check(n, 0, {});
+    check(n + 2048, 2048, {});
+    if (n > 32) check(n + 2048, 2048, std::array{2048 + (n - 1) / 32 * 32});
+    const uint32_t capture = (n - 1) / 32 * 32;
+    if (capture) {
+      check(n, 0, std::array{capture});
+      check(n, capture, {});
+      if (capture > 32) check(n, 32, std::array{capture});
+    }
+  }
+  for (uint32_t cut = 32; cut < 10000; cut += 32)
+    check(10000, 0, std::array{cut});
+  check(8192, 0, std::array{32u, 96u, 640u, 2272u, 2304u, 3072u, 8160u});
+  for (double warmup : {67.06, 127.05, 571.02, 22951.71}) {
+    check(512, 0, {}, warmup);
+    check(513, 0, {}, warmup);
+    check(4096, 3584, {}, warmup);
+  }
+  for (uint32_t n : {2048u, 6144u, 16384u, 131072u})
+    check(n, 0, std::array{n - 32}, 0, true);
+  for (uint32_t added : {6000u, 16000u})
+    check(2048 + added, 2048, std::array{2048 + (added - 1) / 32 * 32}, 0, true);
+}
+
 // Three warm-up tokens took 67 to 22,952 ms on the M1 Ultra. The old
 // bound picked different first tiles for the same 128K Nano prompt.
 void testIsolatedPrefillStartsAtAlignment() {
@@ -2414,6 +2512,7 @@ constexpr test::TestCase kTests[] = {
     {"testPassesYieldToAHigherPriority", testPassesYieldToAHigherPriority},
     {"testIsolatedPrefillStaysWithinItsBound", testIsolatedPrefillStaysWithinItsBound},
     {"testIsolatedPrefillStartsAtAlignment", testIsolatedPrefillStartsAtAlignment},
+    {"testNanoJoinedPrefill", testNanoJoinedPrefill},
     {"testAlignedPrefillLeavesItsTail", testAlignedPrefillLeavesItsTail},
     {"testTheContendedFloorIsConfigured", testTheContendedFloorIsConfigured},
     {"testAFirstPassDoesNotEndStarvation", testAFirstPassDoesNotEndStarvation},

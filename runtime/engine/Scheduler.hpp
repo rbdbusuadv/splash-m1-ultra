@@ -114,6 +114,8 @@ struct LaneShape final {
   uint32_t rowCap = std::numeric_limits<uint32_t>::max();
   bool spill = false;
   bool ended = false;
+  // Do not join blocks across this absolute replay boundary.
+  uint32_t nextCapture = std::numeric_limits<uint32_t>::max();
 };
 
 // The command between its passes as planning reads it: its plan at its next

@@ -250,7 +250,17 @@ Linear::Linear(const DeviceCapabilities &device, Int8Activations int8Activations
     : calibration_(KernelCalibration::of(device)), int8Activations_(int8Activations), step_(step),
       prepareAf8g64_(role == LinearRole::Target && step == StepKind::Prefill && device.appleGpuFamily == 7 &&
                      device.gpuCoreCount == 48),
+      nanoQ80_(role == LinearRole::NanoPreparedQ80 && step == StepKind::Prefill && device.appleGpuFamily == 7 &&
+               device.gpuCoreCount == 48 && calibration_.simdgroupMma),
       taken_(std::move(taken)) {}
+
+bool Linear::prepareNanoQ80(uint32_t rows, uint32_t k, uint32_t n) const noexcept {
+  // Full chunks only. Nano packs Q/K/V/gate into one 18,432-column projection
+  // and Q/K/V into 4,608. The narrower index, latent and beta/alpha plans split K.
+  if (!nanoQ80_ || !rows || rows > 2048 || rows % 512) return false;
+  return (k == 3072 && (n == 18432 || n == 4608 || n == 12288 || n == 4096)) ||
+         (n == 3072 && (k == 1536 || k == 4096 || k == 12288 || k == 768));
+}
 
 LinearPlan Linear::planUnit(LinearWorkload w, uint32_t planOutputs, const UnitFormats &unit,
                             std::span<const UnitFormats> pairTensors, FloatOutput destination, bool rotated,
@@ -263,7 +273,7 @@ LinearPlan Linear::planUnit(LinearWorkload w, uint32_t planOutputs, const UnitFo
         planUnit({w.matrix, first, w.epilogue}, planOutputs, unit, pairTensors, destination, rotated, p, gate),
         planUnit({w.matrix, w.rows - first, w.epilogue}, planOutputs, unit, pairTensors, destination, rotated, p,
                  gate));
-  LinearPlan result(w, selectProjection(calibration_, int8Activations_, step_, selected, unit, pairTensors),
+  LinearPlan result(w, selectProjection(calibration_, int8Activations_, step_, selected, unit, pairTensors, nanoQ80_),
                     destination);
   // A view of leading inputs (the ANE FFN split's down) has no split prefill
   // kernel (requireLeadingInputs): it runs the prefill tile unsplit.
@@ -433,7 +443,8 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
   if (rows > kMaximumDecodeTileRows) {
     const LinearWorkload most{matrix, rows, LinearEpilogue::None};
     bound.include(LinearPlan(most, selectProjection(calibration_, int8Activations_, step_,
-                                                    selectedWorkload(most, shape.planOutputs), unitFormats(shape)))
+                                                    selectedWorkload(most, shape.planOutputs), unitFormats(shape),
+                                                    {}, nanoQ80_))
                       .scratchSize());
   }
   // On the 48-core Apple7 path, the same transient buffer can hold a single
@@ -451,6 +462,13 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
     const uint64_t gpu = k * ((n - side) * sizeof(uint16_t) + rows * sizeof(float));
     const uint64_t cpu = side ? (k * (side + rows) + side * rows) * sizeof(float) : 0;
     bound.partials = std::max(bound.partials, gpu + cpu);
+  }
+  // The same partials arena serves each Nano projection in turn. Q8_0
+  // stores 34 bytes per 32 inputs, or 136 sixteenths of a bit per weight.
+  if (!shape.float32Output && !shape.rotated && shape.weightBits16 == 136 &&
+      prepareNanoQ80(rows, shape.inputSize, shape.outputSize)) {
+    const uint64_t bytes = uint64_t{shape.inputSize} * (shape.outputSize * sizeof(uint16_t) + rows * sizeof(float));
+    bound.partials = std::max(bound.partials, bytes);
   }
   // The same scratch serves one Qwen Q8_0 projection at a time. Exclude
   // the vocabulary projection and leave small shapes on the standard path.
@@ -485,7 +503,8 @@ LinearScratchSize Linear::prefillSplitScratchSize(ProjectionShape shape, uint32_
   for (uint32_t tiled = kMmaPrefillTileRows; tiled < rows + kMmaPrefillTileRows; tiled += kMmaPrefillTileRows) {
     const LinearWorkload chunk{matrix, std::min(tiled, rows), LinearEpilogue::None};
     const LinearWorkload selected = selectedWorkload(chunk, shape.planOutputs);
-    bound.include(LinearPlan(chunk, selectProjection(calibration_, int8Activations_, step_, selected, unitFormats(shape)))
+    bound.include(LinearPlan(chunk, selectProjection(calibration_, int8Activations_, step_, selected,
+                                                     unitFormats(shape), {}, nanoQ80_))
                       .scratchSize());
   }
   return bound;

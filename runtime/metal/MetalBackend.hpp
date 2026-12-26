@@ -405,13 +405,16 @@ static_assert(kCommandTimeoutSeconds > 0.0 && kResidencyKeepAliveSeconds > 0.0);
 // memoryStats() and commandInFlight() may be called from any thread.
 class MetalBackend final {
 public:
+  enum class BusyResidency { Adaptive, RenewWithinBudget };
+
   // Buffers stay wired for residencyKeepAliveSeconds after the last command;
   // an infinite keep-alive holds them while the backend lives. The watchdog
   // gives up on a command that goes longer than commandTimeoutSeconds without
   // progress (kCommandTimeoutSeconds).
   explicit MetalBackend(std::string metallibPath,
                         double residencyKeepAliveSeconds = kResidencyKeepAliveSeconds,
-                        double commandTimeoutSeconds = kCommandTimeoutSeconds);
+                        double commandTimeoutSeconds = kCommandTimeoutSeconds,
+                        BusyResidency busyResidency = BusyResidency::Adaptive);
   ~MetalBackend();
   // Invoked before allocations and submissions; may throw to stop bootstrap.
   void setOperationGuard(std::function<void()> guard);
