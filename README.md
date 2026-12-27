@@ -2,6 +2,8 @@
 
 A community fork of [Paperniuk’s M1/M2 port](https://github.com/paperniuk/splash) of [Inco’s Splash](https://github.com/incoai/splash), based on [PR #186](https://github.com/paperniuk/splash/pull/186).
 
+Mistral 5 Nano support builds on [iansltx’s Apple7/8 port in PR #181](https://github.com/paperniuk/splash/pull/181).
+
 ## Settings for the published 128K runs
 
 One build now includes the Qwen4, Muse and Nano changes. The published timings below come from the individual revisions linked in each comparison. To repeat them, use a 48-core M1 Ultra with 64 GB of unified memory, one model at a time and full GPU share. Each model has its own [pinned prompt](#reproduce-the-128k-inputs) of 131,072 tokens. Generate 128 tokens at temperature zero with EOS ignored.
