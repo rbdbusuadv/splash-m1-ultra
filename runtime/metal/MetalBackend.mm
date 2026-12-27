@@ -365,7 +365,8 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
         return SPLASH_TARGET_VOCABULARY_THREADS;
     if (name == "block_indexer_select" || name == "block_indexer_select_tree")
         return BLOCK_INDEXER_SELECT_THREADS;
-    if (name == "norm_rms_staged" || name == "norm_rms_staged_f32")
+    if (name == "norm_rms_staged" || name == "norm_rms_staged_f32" ||
+        name == "norm_rms_staged_eps1e5" || name == "norm_rms_staged_eps1e5_f32")
         return SPLASH_STAGED_NORM_THREADS;
     if (name == "moe_combine_convolution")
         return MOE_COMBINE_CONVOLUTION_ROWS * MOE_COMBINE_CONVOLUTION_CHANNELS;
