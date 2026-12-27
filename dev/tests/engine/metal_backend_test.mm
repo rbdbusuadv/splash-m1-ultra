@@ -1300,9 +1300,11 @@ void heartbeatRestsWhileCommandsRun(const std::string &metallibPath,
 // near the working-set limit) nor ends residency under itself: the keep-alive
 // counts from the last beat that found it in flight. The set lapses once the
 // keep-alive passes after it.
-// A command that requests renewal keeps the same keep-alive and can
-// receive requests during the host step.
-void longCommandKeepsResidency(const std::string &metallibPath, bool renew = false) {
+// A renewing command must still rest under pressure. With pressure off,
+// this small allocation is far below the working-set limit, so even an
+// ordinary command would renew. testAdaptiveDefault in
+// residency_heartbeat_test.cpp isolates the renew flag near the limit.
+void longCommandKeepsResidency(const std::string &metallibPath, bool renew, bool pressure) {
     constexpr double kKeepAliveSeconds = 0.5;
     constexpr auto kStep = std::chrono::milliseconds(2000);
     ResidencyCalls calls;
@@ -1311,7 +1313,7 @@ void longCommandKeepsResidency(const std::string &metallibPath, bool renew = fal
         std::cout << "SKIP a long command keeps residency: Apple9 or later\n";
         return;
     }
-    BackendInstrumentation::setResidencyMemoryPressure(backend, true);
+    BackendInstrumentation::setResidencyMemoryPressure(backend, pressure);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<volatile uint32_t *>(buffer.contents());
     *value = 0;
@@ -1324,7 +1326,8 @@ void longCommandKeepsResidency(const std::string &metallibPath, bool renew = fal
         requestsBefore = calls.requests;
         endsBefore = calls.ends;
         std::this_thread::sleep_for(kStep);
-        require((renew ? calls.requests > requestsBefore : calls.requests == requestsBefore) && calls.ends == endsBefore,
+        require((pressure ? calls.requests == requestsBefore : calls.requests > requestsBefore) &&
+                    calls.ends == endsBefore,
                 "unexpected heartbeat during a long command: " +
                     std::to_string(calls.requests - requestsBefore) + " requests, " +
                     std::to_string(calls.ends - endsBefore) + " ends");
@@ -1334,7 +1337,8 @@ void longCommandKeepsResidency(const std::string &metallibPath, bool renew = fal
     require(*value == 2, "a long command produced the wrong result");
     require(waitFor([&] { return calls.ends > endsBefore; }, std::chrono::seconds(3)),
             "residency did not lapse after the long command");
-    std::cout << "PASS a long command keeps residency step_ms=" << kStep.count() << '\n';
+    std::cout << "PASS a long command keeps residency renew=" << renew << " pressure=" << pressure
+              << " step_ms=" << kStep.count() << '\n';
 }
 
 // On Apple7/8 the quiet period counts from a command's completion, not its
@@ -4404,8 +4408,13 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"residentHeartbeatUnderPressure", [] {
             heartbeatRestsWhileCommandsRun(metallib, MetalBackend::BusyResidency::RenewWithinBudget);
         }},
-        {"longCommandKeepsResidency", [] { longCommandKeepsResidency(metallib); }},
-        {"longCommandRenewsResidency", [] { longCommandKeepsResidency(metallib, true); }},
+        {"longCommandKeepsResidency", [] {
+            longCommandKeepsResidency(metallib, /*renew=*/false, /*pressure=*/true);
+        }},
+        {"longCommandRenewsResidency", [] {
+            longCommandKeepsResidency(metallib, /*renew=*/true, /*pressure=*/true);
+            longCommandKeepsResidency(metallib, /*renew=*/true, /*pressure=*/false);
+        }},
         {"heartbeatRestsAfterALongCommand", [] { heartbeatRestsAfterALongCommand(metallib); }},
         {"heartbeatRequestsFarFromLimit", [] { heartbeatRequestsFarFromLimit(metallib); }},
         {"residencyRacesTheHeartbeat", [] { residencyRacesTheHeartbeat(metallib); }},
