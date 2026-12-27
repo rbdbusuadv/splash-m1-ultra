@@ -234,13 +234,12 @@ public:
   [[nodiscard]] static RelativeAttentionStagingBytes stagingBytes(
       std::span<const kv::ChunkedPrefillParams> sequences, kv::Layout layout);
   // The workspace of `slots` tile splits, as PagedAttention::workspace; and
-  // those the runtime allocates, as ExecutionPlans::sequenceAttentionWorkspace
-  // and laneAttentionWorkspace size the paged attention's: a prompt
-  // sequence's (kAttentionSequenceSplits, any one sequence's splits) and a
-  // decode lane's (kv::kAttentionMaximumSplits; a step's lanes add theirs).
+  // those the runtime allocates per prompt sequence and per decode lane.
+  // As in ExecutionPlans::sequenceAttentionWorkspace, even an unsplit
+  // sequence needs one slot per query tile in the largest prefill chunk.
   [[nodiscard]] static AttentionWorkspace workspace(uint32_t slots, kv::Layout layout);
   [[nodiscard]] static AttentionWorkspace sequenceWorkspace(kv::Layout layout) {
-    return workspace(kAttentionSequenceSplits, layout);
+    return workspace(std::max(kAttentionSequenceSplits, kv::attentionTiles(SPLASH_PREFILL_TOKEN_BUDGET)), layout);
   }
   [[nodiscard]] static AttentionWorkspace laneWorkspace(kv::Layout layout) {
     return workspace(kv::kAttentionMaximumSplits, layout);

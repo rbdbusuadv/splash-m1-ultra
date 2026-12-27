@@ -222,6 +222,24 @@ void draftAttentionPlans() {
   }
 }
 
+void inklingPrefillWorkspace() {
+  const model::Inkling2LoopLayout inkling;
+  kv::Layout layout = inkling.kvLayout();
+  for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+    layout.format = format;
+    const AttentionWorkspace capacity = RelativeAttention::sequenceWorkspace(layout);
+    for (const uint32_t rows : {2048U, 2049U, uint32_t{SPLASH_PREFILL_TOKEN_BUDGET}}) {
+      const std::array sequence{sequenceOf(0, rows)};
+      for (const uint32_t family : {7U, 8U, 9U, 10U, 11U}) {
+        const ExecutionPlans plans(device(family), Int8Activations::Off);
+        const auto plan = RelativeAttention::plan(sequence, layout, plans.calibration().attention,
+                                                  Int8Activations::Off, capacity, inkling.fullAttention());
+        require(!plan.dispatches().empty(), "Inkling prefill did not plan its query tiles");
+      }
+    }
+  }
+}
+
 void inklingDecodeClasses() {
   const model::Inkling2LoopLayout inkling;
   const auto moe = std::pair{inkling.moeBlockShape(), kRouterFormat};
@@ -825,6 +843,7 @@ void precisionLineNamesWhatThePlansSelect() {
 int main() {
   try {
     baselinePlans();
+    inklingPrefillWorkspace();
     inklingDecodeClasses();
     int8ActivationsSetting();
     precisionLineNamesWhatThePlansSelect();
