@@ -827,7 +827,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // whose K/V spills, which only a block-sparse target with a spillable
   // layout may have.
   const bool kvMaySpill = config.model.capabilities.sparseKv && kvLayout.spillable();
-  std::array<std::array<uint64_t, 2>, 2> arenaBytes{}, spillArenaBytes{};
+  std::array<std::array<uint64_t, 2>, 2> arenaBytes{}, spillArenaBytes{}, spillSelectionBytes{};
   // The arenas' lanes, the start's (the default's where a start compares what
   // its lanes cost, below), and the target's geometry that plans them.
   uint32_t lanes = config.lanes;
@@ -868,6 +868,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                        stagingBytes + aneFfnBytes,
          .arenaBytes = arenaBytes,
          .spillArenaBytes = spillArenaBytes,
+         .spillSelectionBytes = spillSelectionBytes,
          .laneStateBytes = stateLayout.laneBytes(),
          .kvLayout = kvLayout,
          .windowTokens = config.model.capabilities.maximumContextTokens,
@@ -923,9 +924,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   const bool sharded = model::ModelMemoryPlan::plannedWithShardedSelection(requestedContextTokens);
   const auto planArenas = [&](const model::QwenTargetGeometry &target) {
     try {
-      const auto arenas = [&](model::StreamedParts parts) {
+      const auto arenas = [&](model::StreamedParts parts, uint64_t *selection = nullptr) {
         const model::ModelMemoryPlan streamed = model::plannedRuntimeMemory(
             config.model, target, operators, config.kvFormat, config.stateFormat, parts, lanes, sharded);
+        if (selection && !streamed.shardedSelection) *selection = streamed.shardedSelectionBytes;
         return streamed.sharedPrefillPlannedAllocatedBytes + streamed.sharedDecodePlannedAllocatedBytes;
       };
       for (const bool table : {false, true}) {
@@ -934,7 +936,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           model::StreamedParts parts{.experts = experts && streamable.expertBytes, .tableRowBytes = tableRowBytes};
           arenaBytes[experts][table] = arenas(parts);
           parts.kv = true;
-          if (kvMaySpill) spillArenaBytes[experts][table] = arenas(parts);
+          if (kvMaySpill) spillArenaBytes[experts][table] = arenas(parts, &spillSelectionBytes[experts][table]);
         }
       }
     } catch (const std::exception &error) {

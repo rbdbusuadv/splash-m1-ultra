@@ -3,6 +3,7 @@
 #include "metal/abi/PagedAttention.h"
 #include "model/KvBlockCache.hpp"
 #include "model/KvHistoryStream.hpp"
+#include "ops/BlockIndexer.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -106,7 +107,7 @@ struct SpillFloors final {
 // A spill-capable target's spill plan beside floors of `floors` bytes; a
 // disabled one for a target that cannot spill, or whose floors cannot hold
 // even an empty Spill request, which then serves what stays resident.
-KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
+KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors, uint64_t selectionBytes) {
   KvSpillPlan spill;
   const kv::Layout &layout = in.kvLayout;
   if (!in.sparseKv || !layout.spillable() || !in.tierWritable) return spill;
@@ -123,7 +124,12 @@ KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
       .indexRunwayBytes = layout.mostOverExtents(
           [&](uint32_t extentPages) { return uint64_t{extentPages} * layout.indexBytesPerModelPage(); })};
   const uint64_t room = saturatingSubtract(in.hardBudgetBytes, floors);
-  const auto fits = [&](uint32_t tokens) { return spillFloors.bytes(tokens, 1) <= room; };
+  // The starting arena may lack sharded selection. Count the scratch a
+  // relaunch at this context must hold alongside the same spill floors.
+  const auto fits = [&](uint32_t tokens) {
+    const uint64_t scratch = ops::BlockIndexer::shardsSelection(tokens) ? selectionBytes : 0;
+    return spillFloors.bytes(tokens, 1) <= saturatingSubtract(room, scratch);
+  };
   if (!fits(0)) return spill;
   // The longest context the floors hold, and the longest the SSD cache's
   // room for active KV holds beside every lane's state.
@@ -170,7 +176,7 @@ KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
 // The plan of the parts as resolved beside arenas of `arenaBytes`, or of
 // `spillArenaBytes` where the plan spills (planStreamedMemory).
 StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &experts, const Part &table,
-                               uint64_t arenaBytes, uint64_t spillArenaBytes) {
+                               uint64_t arenaBytes, uint64_t spillArenaBytes, uint64_t selectionBytes) {
   const kv::Layout &layout = in.kvLayout;
   const auto overflow = [] { return StreamedMemoryResult{std::nullopt, "the memory plan overflows uint64"}; };
   // The floors: what loads, the arenas and the stores at what the floors
@@ -188,9 +194,13 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
   // instead, at least as large, beside which its spill floors must fit.
   uint64_t spillFloors = 0;
   if (!checkedAdd(floors, saturatingSubtract(spillArenaBytes, arenaBytes), spillFloors)) return overflow();
-  StreamedMemoryPlan plan{.spill = planSpill(in, spillFloors)};
+  StreamedMemoryPlan plan{.spill = planSpill(in, spillFloors, selectionBytes)};
   KvSpillPlan &spill = plan.spill;
-  if (spill.enabled) floors = spillFloors;
+  if (spill.enabled) {
+    floors = spillFloors;
+    if (ops::BlockIndexer::shardsSelection(spill.floorTokens) &&
+        !checkedAdd(floors, selectionBytes, floors)) return overflow();
+  }
   if (!checkedAdd(floors, spill.floorBytes, floors)) return overflow();
   if (floors > in.hardBudgetBytes)
     return {std::nullopt,
@@ -366,7 +376,8 @@ StreamedMemoryResult planStreamedMemory(const StreamedMemoryInputs &in) {
   bool expertsStream = experts->streams, tableStreams = table->streams;
   for (;;) {
     StreamedMemoryResult result = planParts(in, *experts, *table, in.arenaBytes[expertsStream][tableStreams],
-                                            in.spillArenaBytes[expertsStream][tableStreams]);
+                                            in.spillArenaBytes[expertsStream][tableStreams],
+                                            in.spillSelectionBytes[expertsStream][tableStreams]);
     if (!result.plan || ((expertsStream || !result.plan->expertBytes) && (tableStreams || !result.plan->tableBytes)))
       return result;
     expertsStream = expertsStream || result.plan->expertBytes;

@@ -35,6 +35,9 @@ struct StreamedMemoryInputs final {
   // and holds where its verifies' listed blocks are, so they are at least
   // arenaBytes'. A plan that spills takes them.
   std::array<std::array<uint64_t, 2>, 2> spillArenaBytes{};
+  // Extra decode scratch above the sharded-selection threshold, by the
+  // same streaming choices. Zero where spillArenaBytes already includes it.
+  std::array<std::array<uint64_t, 2>, 2> spillSelectionBytes{};
   uint64_t laneStateBytes = 0;
   kv::Layout kvLayout;
   // The model's window (servedContextTokens), the context --max-context
