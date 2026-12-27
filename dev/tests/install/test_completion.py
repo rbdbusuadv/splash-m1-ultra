@@ -443,6 +443,22 @@ class CompletionTests(unittest.TestCase):
                         )
                         self.assertEqual(actual.splitlines(), ["serve", *expected])
 
+    def test_bash_filename_completion_is_local_to_the_option(self):
+        _, directory = self.layout()
+        (self.root / "local target.gguf").touch()
+        for shell in bash_paths():
+            with self.subTest(shell=shell):
+                # Complete the path, then insert the model's ':' and variant on the same line.
+                actual = self.shell_tab(
+                    directory / "splash.bash",
+                    "splash serve --lora loc\t--model unsloth/Model-GGUF\tUD",
+                    shell=shell,
+                )
+                self.assertEqual(
+                    actual.splitlines(),
+                    ["serve", "--lora", "local target.gguf", "--model", GGUF[1]],
+                )
+
     def test_zsh_completes_local_model_paths_with_spaces(self):
         _, directory = self.layout()
         (self.root / "local target.gguf").touch()
