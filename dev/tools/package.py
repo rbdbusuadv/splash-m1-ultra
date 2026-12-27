@@ -56,6 +56,7 @@ SERVER_FILES = (
     "chat_format.py",
     "tool_schema.py",
     "tokenization.py",
+    "tekken.py",
     "json_codec.py",
     "lru.py",
     "latency.py",
@@ -118,7 +119,7 @@ OPTIONAL_ENGINE_FILES = ("host-step.metallib",)
 SMOKE_IMPORTS = (
     "import sys; sys.path.insert(0, '.'); "
     "import tokenizers, llguidance, numpy, PIL, transformers, huggingface_hub, pypdfium2; "
-    "import server.server, install.launcher"
+    "import server.server, server.tekken, install.launcher"
 )
 
 
