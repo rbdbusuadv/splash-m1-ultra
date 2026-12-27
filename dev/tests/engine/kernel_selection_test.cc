@@ -76,7 +76,7 @@ using namespace splash::ops;
 // runners' Apple9 sizes. Zero cores is a device that reports none, planned at
 // kAssumedGpuCores (32) on every family, so Apple9's alone.
 constexpr std::pair<uint32_t, uint32_t> kDevices[] = {
-    {7, 0}, {7, 8}, {7, 16}, {7, 24}, {7, 32}, {8, 10}, {8, 19}, {8, 38},
+    {7, 0}, {7, 8}, {7, 16}, {7, 24}, {7, 32}, {7, 48}, {8, 10}, {8, 19}, {8, 38},
     {9, 0},   {9, 1},   {9, 10},  {9, 11},  {9, 14},  {9, 16},  {9, 20},  {9, 40},
     {10, 10}, {10, 16}, {10, 20}, {10, 32}, {10, 40}, {11, 12}, {11, 20}};
 
