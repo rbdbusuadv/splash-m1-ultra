@@ -1854,8 +1854,10 @@ void testRelaunchKeepsTheSpilledContext(const char *metallibPath) {
   const StreamedStart first = startStreamed(config);
   require(first.volumeAvailable == 500 * kGiB,
           "an SSD cache whose files opened did not read the volume its start read to open them");
-  require(startStreamed(config, first.context).context >= first.context,
-          "a --max-context of the context a start spills for was not held");
+  const StreamedStart requested = startStreamed(config, first.context);
+  require(requested.context >= first.context,
+          "a start spilled for " + std::to_string(first.context) + " tokens, but requesting that --max-context held " +
+              std::to_string(requested.context) + " tokens at the same budget");
   config.diskVolume = reading(localVolume(11 * kGiB));
   const StreamedStart refused = startStreamed(config);
   require(first.tier && !refused.tier && refused.context < first.context &&
@@ -2473,11 +2475,10 @@ void testThePlanCountsTheSpilledKvReadersTables(const char *metallibPath) {
   require(extents.size() > 1, "BF16 starts across budgets took KV extents of one size");
 }
 
-// The bound of one attention layer's pairs a command may compute: a full
-// chunk's at the end of the native window of 262,144 tokens of every family
-// (Bootstrap.mm's former EngineConfig::maximumPrefillAttentionPairs).
-constexpr uint64_t kLayerPairs = 534'774'784;
+// The last full chunk in these fixtures' native window attends to
+// 262,144 - kChunk + 1 keys in its first row and 262,144 in its last.
 constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
+constexpr uint64_t kLayerPairs = uint64_t{kChunk} * (2 * 262'144 - kChunk + 1) / 2;
 
 // The names of a runtime's pools, in order.
 std::vector<std::string> poolNames(model::Runtime &runtime) {

@@ -129,7 +129,7 @@ void testYieldingNoPassCommandDoesNothing() {
 // anywhere in a conversation leaves its long prompts' commands groups.
 void testImagePromptsRunPrefillGroups() {
   for (bool images : {false, true}) {
-    test::TestKvStorage storage(512, 4096, 4);
+    test::TestKvStorage storage(1024, 4096, 4);
     KvPool pool(storage, 0);
     engine::Cache cache(pool, nullptr, nullptr);
     Executor model;
@@ -139,7 +139,7 @@ void testImagePromptsRunPrefillGroups() {
     engine::Engine engine(test::engineConfig(), cache, model, events);
     guardReleases(storage, engine);
     model.time(test::passingTarget());
-    auto value = request(1, std::vector<uint32_t>(8193, 7));
+    auto value = request(1, std::vector<uint32_t>(model.groupRows + 1, 7));
     if (images) {
       value.images = {{4000, 16, 8, 8, 1, 1}};
       value.imagePixels.assign(value.images.front().pixelBytes(splash::ops::kImagePatchPixels), 1);
@@ -182,7 +182,7 @@ void testTicketAdvancesOnTheEngineWakes() {
 // cancel between passes ends the request at once, the rest of its command unrun.
 void testPrefillPassesInterleaveDecodeAndEndAtACancel() {
   for (const bool cancel : {false, true}) {
-    test::TestKvStorage storage(512, 4096, 4);
+    test::TestKvStorage storage(1024, 4096, 4);
     KvPool pool(storage, 0);
     engine::Cache cache(pool, nullptr, nullptr);
     Executor model;
@@ -213,7 +213,7 @@ void testPrefillPassesInterleaveDecodeAndEndAtACancel() {
     double now = 1;
     tickUntil(engine, now, [&] { return events.outputs.contains(1); }, "the short request did not decode");
     // Two groups, each in the passes that bound it beside the decoding lane.
-    engine.submit(request(2, std::vector<uint32_t>(8193, 7)));
+    engine.submit(request(2, std::vector<uint32_t>(model.groupRows + 1, 7)));
     const auto prefill = [](const Command &command) {
       return command.kind == WorkKind::Prefill && command.requestId == 2;
     };
@@ -229,7 +229,7 @@ void testPrefillPassesInterleaveDecodeAndEndAtACancel() {
               "a cancelled command's passes ran on, or the decoding lane stopped");
     } else {
       tickUntil(engine, now, [&] { return events.outputs.contains(2); }, "the long prompt did not end");
-      require(model.prefillChunks.at(2) == 2 && model.prefillRows == 100 + 8193,
+      require(model.prefillChunks.at(2) == 2 && model.prefillRows == 100 + model.groupRows + 1,
               "a command in passes committed its rows other than once, with its last pass");
     }
     std::vector<Command> prefills;
@@ -1084,8 +1084,8 @@ void testShortTurnsBetweenStreamedGroups() {
 
 // A lane joins a command with the rows that spare it a command of its own,
 // never to fill the leader's chunk, which delays the leader and advances no
-// one's completion: beside a prompt of 30 rows, one of 2060 takes 12, and its
-// other 2048 run as a chunk of their own.
+// one's completion. Beside a prompt of 30 rows the longer prompt contributes
+// its 12 extra rows, leaving one full chunk.
 void testALaneJoinsWithTheRowsThatSpareItACommand() {
   test::TestKvStorage storage(512, 4096, 4);
   KvPool pool(storage, 0);
@@ -1105,11 +1105,11 @@ void testALaneJoinsWithTheRowsThatSpareItACommand() {
   Events events;
   engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, model, events);
   guardReleases(storage, engine);
-  engine.submit(request(1, std::vector<uint32_t>(2060, 7)));
+  engine.submit(request(1, std::vector<uint32_t>(model.groupRows + 12, 7)));
   engine.submit(request(2, std::vector<uint32_t>(30, 8)));
   runUntilIdle(engine);
   require(events.completedCount == 2 &&
-              commands == std::vector<std::vector<uint32_t>>{{12, 30}, {2048, 0}},
+              commands == std::vector<std::vector<uint32_t>>{{12, 30}, {model.groupRows, 0}},
           "a lane joined a command with more rows than spare it a command of its own");
 }
 
@@ -1134,7 +1134,7 @@ void recordPrefills(Executor &model, RanRows &commands) {
 
 // A capture refused at a boundary inside a lane's command cuts the command there
 // (LaneShape::rowCap), and the next command goes on from the boundary: a group of
-// 7000 rows crosses its checkpoint at 4096, which the model refuses.
+// 11096 rows crosses its checkpoint at 4096, which the model refuses.
 void testACaptureCutReplansWithARowCap() {
   test::TestKvStorage storage(512, 4096, 4);
   KvPool pool(storage, 0);
@@ -1148,7 +1148,7 @@ void testACaptureCutReplansWithARowCap() {
   engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, model, events);
   guardReleases(storage, engine);
   model.time(test::passingTarget());
-  engine.submit(request(1, std::vector<uint32_t>(7000, 7)));
+  engine.submit(request(1, std::vector<uint32_t>(11096, 7)));
   runUntilIdle(engine);
   const EngineSnapshot counts = engine.snapshot();
   require(events.completedCount == 1 && !commands.empty() &&
@@ -1156,34 +1156,36 @@ void testACaptureCutReplansWithARowCap() {
           "the command did not end at the boundary whose capture was refused");
   require(counts.captureCuts == 1 && counts.replans >= 1,
           "the capture cut was not planned again with the lane's rows capped");
-  require(commands.size() >= 2 && commands[1].front() == std::pair<uint64_t, uint32_t>{1, 7000 - 4096},
+  require(commands.size() >= 2 && commands[1].front() == std::pair<uint64_t, uint32_t>{1, 11096 - 4096},
           "the next command did not go on from the boundary");
 }
 
 // A capture cut's row cap holds for its tick only: the next tick plans the lane's
 // command uncut and admits no prompt that command cannot hold (a long prompt's
-// 24 sparing rows fit beside the cut's 4096 rows, not the next command's 8192).
+// 24 sparing rows fit beside the cut's two chunks, not the next command's four).
 void testARowCapEndsWithItsTick() {
-  test::TestKvStorage storage(2048, 4096, 4);
+  test::TestKvStorage storage(4096, 4096, 4);
   KvPool pool(storage, 0);
   engine::Cache cache(pool, nullptr, nullptr);
   Executor model;
   test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget, 1, true)(model);
   RanRows commands;
   recordPrefills(model, commands);
-  model.denyReservationAt = engine::kPrefillCheckpointTokens;
+  constexpr uint32_t cut = 2 * model::ExecutionLimits::prefillTokenBudget;
+  model.denyReservationAt = cut;
   Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, model, events);
+  engine::Engine engine(test::engineConfig({.maxContext = 102400, .prefillCheckpointTokens = cut}),
+                        cache, model, events);
   guardReleases(storage, engine);
   model.time(test::kM6FlashNextQ2);
-  engine.submit(request(1, std::vector<uint32_t>(18'096, 7)));
+  engine.submit(request(1, std::vector<uint32_t>(2 * model.groupRows + 1712, 7)));
   double now = 1;
   static_cast<void>(engine.tick(now++));
-  require(commands == RanRows{{{1, engine::kPrefillCheckpointTokens}}} && engine.snapshot().captureCuts == 1,
+  require(commands == RanRows{{{1, cut}}} && engine.snapshot().captureCuts == 1,
           "the prompt's first group did not end at the boundary whose capture was refused");
-  engine.submit(request(2, std::vector<uint32_t>(24'600, 8)));
+  engine.submit(request(2, std::vector<uint32_t>(3 * model.groupRows + 24, 8)));
   tickUntil(engine, now, [&] { return commands.size() == 2; }, "the prompt's next command did not run");
-  require(commands[1] == std::vector<std::pair<uint64_t, uint32_t>>{{1, 8192}} &&
+  require(commands[1] == std::vector<std::pair<uint64_t, uint32_t>>{{1, model.groupRows}} &&
               events.startIds == std::vector<uint64_t>{1},
           "admission started a prompt the next command did not serve, planned beside the cut command's rows");
   tickUntil(engine, now, [&] { return idle(engine); }, "the prompts did not end");
@@ -1388,7 +1390,8 @@ void testSpillPromptsTriedTogetherPrefillApart() {
     return test::CommandTimes{};
   };
   spill.engine.submit(Spilling::prompt(1, 1, 15, 4));
-  spill.engine.submit(Spilling::prompt(2, 2, 70, 4));
+  constexpr uint32_t chunkPages = model::ExecutionLimits::prefillTokenBudget / KvCache::pageTokens;
+  spill.engine.submit(Spilling::prompt(2, 2, chunkPages + 6, 4));
   spill.runUntilIdle();
   require(spill.events.completedCount == 2 && spill.events.failedCount == 0 &&
               std::ranges::none_of(prefills, [](const std::vector<uint64_t> &lanes) { return lanes.size() > 1; }),

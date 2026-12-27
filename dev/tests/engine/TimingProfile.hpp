@@ -25,6 +25,10 @@ namespace splash::test {
 // linear through them and kept to its physical range by the caller.
 using SlotCurve = std::array<std::pair<uint32_t, double>, 2>;
 
+// TimingProfile.cpp records costs per 2,048 rows. Replaying those
+// measurements changes the fake clock only, never the scheduler's limits.
+inline constexpr uint32_t kRecordedChunkRows = 2048;
+
 struct TimingProfile final {
   std::string_view name;
   // Layer l (from 0) attends when (l + 1) % attentionEvery == 0, at `reach`
@@ -35,6 +39,7 @@ struct TimingProfile final {
   model::AttentionReach reach{};
   // A command's or pass's turnaround u; a measured u replaces the default.
   double turnaroundMilliseconds = 0;
+  uint32_t chunkRows = model::ExecutionLimits::prefillTokenBudget;
   // GPU work of a whole command (every layer): per chunk the rows fill, per
   // row, per 1e6 query-key pairs and block-index pairs over the layers run,
   // and per distinct expert a layer routes.
@@ -76,7 +81,7 @@ struct TimingProfile final {
 };
 
 // A recorded prefill command, and a recorded prompt of commands of
-// ExecutionLimits::prefillTokenBudget rows from `position` (TTFT, for the
+// kRecordedChunkRows rows from `position` (TTFT, for the
 // targets whose commands were not recorded one by one).
 struct MeasuredCommand final {
   uint32_t rows = 0;
@@ -263,8 +268,7 @@ private:
         indexPairs += blocks(uint64_t{lane.position} + lane.rows) - blocks(lane.position);
       indexPages += lane.indexPages;
     }
-    result.chunks = (result.rows + model::ExecutionLimits::prefillTokenBudget - 1) /
-                    model::ExecutionLimits::prefillTokenBudget;
+    result.chunks = (result.rows + profile_.chunkRows - 1) / profile_.chunkRows;
     work.attentionPairs = (attending - full) * reachPairs + full * densePairs;
     // The target's heaviest attention layer whatever layers the pass runs: a
     // pass does not split a layer (CommandWork::layerAttentionPairs).

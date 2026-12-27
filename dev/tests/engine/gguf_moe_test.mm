@@ -1646,7 +1646,9 @@ int moe(MetalBackend &backend) {
       if (testedFormat(f))
         for (const bool upInGateFormats : {false, true}) models.push_back(modelFormats(shape, f, upInGateFormats));
   }
-  for (const std::array<Fmt, 6> &formatSet : models) {
+  // The reference and every comparison for one mix finish here.
+  // Drain completed Metal commands before staging the next mix.
+  for (const std::array<Fmt, 6> &formatSet : models) @autoreleasepool {
     const Model m = makeModel(backend, shape, formatSet);
     std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
     const std::string formats = formatNames(m);

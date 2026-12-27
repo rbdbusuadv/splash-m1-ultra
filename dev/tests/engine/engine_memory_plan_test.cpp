@@ -203,7 +203,7 @@ void testStateFormatStatus() {
 }
 
 // The minimum holds the KV runway, the whole smallest extents that hold the
-// pages startup warmup runs on: two of the 27B's 32-page BF16 extents.
+// pages startup warmup runs on: four of the 27B's 32-page BF16 extents.
 void testMinimumHoldsTheWarmupRunway() {
   auto profile = model();
   profile.targetKvLayout.format = kv::Format::BFloat16;
@@ -211,8 +211,11 @@ void testMinimumHoldsTheWarmupRunway() {
           "the BF16 fixture's smallest extent changed");
   const EngineMemoryPlan plan = test::requireMemoryPlan(device(), profile);
   const auto &budget = plan.breakdown();
+  // Check the extent-rounded runway independently of ExecutionLimits::runwayPages.
+  constexpr uint32_t pages = (model::ExecutionLimits::prefillTokenBudget + 31) / 32;
+  constexpr uint32_t runway = (pages + 31) / 32 * 32;
   require(budget.minimumDynamicBytes ==
-              budget.laneStateBytes + 64 * (budget.kvPageBytes + 32 * model::kLookupIndexTokenBytes),
+              budget.laneStateBytes + runway * (budget.kvPageBytes + 32 * model::kLookupIndexTokenBytes),
           "the minimum does not hold the warmup runway");
   const auto refused =
       evaluateEngineMemoryPlan(device(), profile, budget.minimumRequiredBytes - 1);
@@ -423,8 +426,8 @@ void testModelProvidedKvGeometry() {
           "model-provided Q8 geometry is missing from status");
 }
 
-// A windowed layout's request holds whole only its lane's floor of blocks, its window's 16, a prefill chunk's 64
-// and one more, 81 blocks of a base page and a window unit, and past them each block's base page: Flint's 49
+// A windowed layout's request holds whole only its lane's floor of blocks, its window's 16, a prefill chunk's 128
+// and one more, 145 blocks of a base page and a window unit, and past them each block's base page: Flint's 49
 // layers of 4 heads of 128, 35 of them windowed over 512 keys, take pages of its 14 layers no window bounds, a
 // window unit of 3 pages (7 slots unused). One request's KV is priced so in whole extents, with each block's
 // tokens' lookup index; it holds more than three times the tokens of pages of every layer, the status names the
@@ -445,7 +448,8 @@ void testWindowedKvCostsItsFloorWhole() {
   const EngineMemoryBreakdown &budget = windowedPlan.breakdown();
   const EngineMemoryBreakdown full = test::requireMemoryPlan(device(), unwindowed).breakdown();
   const uint64_t available = budget.dynamicBudgetBytes - budget.laneStateBytes;
-  const uint64_t index = 32 * model::kLookupIndexTokenBytes, floor = 81, unit = 3;
+  const uint64_t index = 32 * model::kLookupIndexTokenBytes, unit = 3;
+  constexpr uint64_t floor = 16 + model::ExecutionLimits::prefillTokenBudget / 32 + 1;
   const uint64_t blocks = budget.kvCapacityPages - unit * floor;
   const uint64_t held = uint64_t{budget.kvCapacityPages} * budget.kvPageBytes + blocks * index;
   require(budget.kvPageBytes == 473'088 && budget.kvWindowFloorPages == unit * floor &&
@@ -463,7 +467,8 @@ void testWindowedKvCostsItsFloorWhole() {
               budget.kvSmallestExtentPages == flint.targetKvLayout.minimumExtentPages(),
           "a windowed runway's window pages were charged a lookup index, or its extent went unreported");
   require(full.kvWindowFloorPages == 0 &&
-              test::jsonOf(windowedPlan).find("\"kv_window\":{\"floor_pages\":243}") != std::string::npos &&
+              test::jsonOf(windowedPlan).find("\"kv_window\":{\"floor_pages\":" + std::to_string(unit * floor) + "}") !=
+                  std::string::npos &&
               test::jsonOf(test::requireMemoryPlan(device(), unwindowed)).find("kv_window") == std::string::npos,
           "the status did not name a windowed layout's floor alone, in window pages");
   flint.commandPages = 256;

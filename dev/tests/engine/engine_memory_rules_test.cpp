@@ -1006,11 +1006,12 @@ void testALaneBelowAWaitingClaimTakesWhatItLacksBeyondTheHeldPages() {
 // takes the checkpoint's buffers only when refused.
 void testAReplayPointBesideACheckpointIsReservedInAClaim() {
   PassesUnderALimit passes(1ULL << 30);
-  passes.submit(1, 6145, RequestPriority::Normal);
+  // The checkpoint must be a full prefill chunk below the replay point.
+  passes.submit(1, 8193, RequestPriority::Normal);
   passes.runUntil([&] { return idle(passes.engine); }, "the prompt did not finish");
   const EngineSnapshot counts = passes.engine.snapshot();
   require(test::capturedStates(passes.model, 1) ==
-                  std::vector<std::pair<uint32_t, uint64_t>>{{4096, 6145}, {6144, 6145}} &&
+                  std::vector<std::pair<uint32_t, uint64_t>>{{4096, 8193}, {8192, 8193}} &&
               counts.checkpointPublications == 1 && counts.replayStatePublications == 1 &&
               passes.model.heldStateBytes == 128 && passes.events.usage.contains(1) &&
               passes.events.failedCount == 0,
@@ -1104,7 +1105,7 @@ struct LeftOutLane final {
   LandingUnit landing{1ULL << 30};
 
   LeftOutLane() {
-    EngineRequest first = harness.request(1, std::vector<uint32_t>(5048, 1));
+    EngineRequest first = harness.request(1, std::vector<uint32_t>(model::ExecutionLimits::prefillTokenBudget + 3000, 1));
     first.maxNewTokens = 2;
     first.deadlineMilliseconds = 1e9;
     harness.engine.submit(std::move(first));
@@ -2109,16 +2110,16 @@ void testAnImageThatCannotFitIsRefusedBeforeItTakesAnything() {
 }
 
 // An image's memory is reclaimable once the command that writes its last rows completes, so a prompt takes KV
-// beside it only for its tokens through that command: one of 4,000 tokens whose image comes first is served where
-// 3,000 fit beside the image, and the same prompt with its image last is refused before it takes anything.
+// beside it only for its tokens through that command: one of 8,000 tokens whose image comes first is served where
+// 6,000 fit beside the image, and the same prompt with its image last is refused before it takes anything.
 void testAPromptTakesKvBesideItsImagesOnlyThroughTheirCommand() {
   HarnessOptions options{.pages = 256};
-  // The plan's lone request holds 10,000 tokens beside 4 KiB of images, 3,000 beside more.
-  options.engine.residentTokensBeside = [](uint64_t bytes) { return bytes > 4096 ? uint64_t{3000} : 10'000; };
+  // The plan's lone request holds 10,000 tokens beside 4 KiB of images, 6,000 beside more.
+  options.engine.residentTokensBeside = [](uint64_t bytes) { return bytes > 4096 ? uint64_t{6000} : 10'000; };
   test::EngineHarness harness(std::move(options));
   harness.model.imageBytes = 600 * 1024;
   const auto withImage = [&](uint64_t id, uint32_t at) {
-    EngineRequest value = waitRequest(id, 4000, 7 + static_cast<uint32_t>(id), 8);
+    EngineRequest value = waitRequest(id, 8000, 7 + static_cast<uint32_t>(id), 8);
     value.images = {{at, 16, 8, 8, id, id}};
     value.imagePixels.assign(value.images.front().pixelBytes(splash::ops::kImagePatchPixels), 1);
     return value;
@@ -2126,13 +2127,13 @@ void testAPromptTakesKvBesideItsImagesOnlyThroughTheirCommand() {
   harness.engine.submit(withImage(1, 0));
   harness.runUntilIdle();
   require(harness.events.failedCount == 0 && harness.events.completedCount == 1,
-          "a prompt of 4,000 tokens whose image comes first was not served beside 3,000 tokens' room past its image");
-  harness.engine.submit(withImage(2, 3984));
+          "a prompt of 8,000 tokens whose image comes first was not served beside 6,000 tokens' room past its image");
+  harness.engine.submit(withImage(2, 7984));
   harness.runUntilIdle();
   require(harness.events.failures == std::vector<std::string>{"capacity_exhausted"} &&
               !harness.model.requests.contains(2) &&
-              harness.events.capacities.front() == CapacityShortfall{CapacityLimit::ImageMemory, 2999},
-          "a prompt of 4,000 tokens whose image comes last was not refused before it took anything");
+              harness.events.capacities.front() == CapacityShortfall{CapacityLimit::ImageMemory, 5999},
+          "a prompt of 8,000 tokens whose image comes last was not refused before it took anything");
 }
 
 // A lone request whose every count meets its need in error, so that its attempts are refused again at each try,

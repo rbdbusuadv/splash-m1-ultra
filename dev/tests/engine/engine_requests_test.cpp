@@ -216,25 +216,25 @@ void testSharedPrefillRebuildsTheMissingJunctionOnce() {
   Executor &model = h.model;
   Events &events = h.events;
   engine::Engine &engine = h.engine;
-  engine.submit(request(1, std::vector<uint32_t>(6530, 7)));
+  engine.submit(request(1, std::vector<uint32_t>(8578, 7)));
   h.runUntilIdle();
-  std::vector<uint32_t> branch(6575, 7);
-  std::fill(branch.begin() + 6517, branch.end(), 8);
+  std::vector<uint32_t> branch(8623, 7);
+  std::fill(branch.begin() + 8565, branch.end(), 8);
   {
     // The prompt kept its last checkpoint, at 4096; the branch point has KV
     // and no state.
     auto hit = cache.lookup(branch, {});
-    require(hit.kvBoundary == 6496 && hit.resumeBoundary() == 4096,
+    require(hit.kvBoundary == 8544 && hit.resumeBoundary() == 4096,
             "fixture did not recreate an internal branch past the kept checkpoint");
   }
   const uint32_t before = model.prefillRows;
   for (uint32_t id = 2; id <= 5; ++id) {
-    std::fill(branch.begin() + 6517, branch.end(), id + 10);
+    std::fill(branch.begin() + 8565, branch.end(), id + 10);
     engine.submit(request(id, branch));
   }
   h.runUntilIdle();
-  require(model.prefillRows - before == (6496 - 4096) + 4 * (6575 - 6496) &&
-              model.restored == 4096 + 3 * 6496 && events.completedCount == 5,
+  require(model.prefillRows - before == (8544 - 4096) + 4 * (8623 - 8544) &&
+              model.restored == 4096 + 3 * 8544 && events.completedCount == 5,
           "concurrent internal branches each rebuilt the missing GDN state");
 }
 
@@ -403,30 +403,30 @@ void testSharedPrefillHonorsPriorityAndLateArrival() {
 // state is complete.
 void testLateSharedPrefillExtendsTheProducerPlan() {
   for (bool denyCheckpoint : {false, true}) {
-    test::EngineHarness h({.pages = 512});
+    test::EngineHarness h({.pages = 1024});
     Executor &model = h.model;
     Events &events = h.events;
     engine::Engine &engine = h.engine;
     if (denyCheckpoint)
       model.denyReservationAt = 4096;
-    engine.submit(request(1, std::vector<uint32_t>(6601, 7)));
+    engine.submit(request(1, std::vector<uint32_t>(8649, 7)));
     static_cast<void>(tickAt(h, 0));
     for (uint32_t id = 2; id <= 4; ++id) {
-      std::vector<uint32_t> branch(6601, 7);
+      std::vector<uint32_t> branch(8649, 7);
       std::fill(branch.begin() + 6000, branch.end(), id + 10);
       engine.submit(request(id, branch));
     }
     h.runUntilIdle();
     require(events.completedCount == 4 && events.failedCount == 0 &&
-                model.prefillRows == 6601 + 3 * (6601 - 5984) &&
+                model.prefillRows == 8649 + 3 * (8649 - 5984) &&
                 model.restored == 3 * 5984,
             "late siblings recomputed the prefix after the producer's checkpoint");
   }
 }
 
 // A late sibling gets a new boundary only where a whole draft window can still be
-// captured for it: past the producer's command end (7232) or a boundary planned
-// before it (6976), not at 5600; sharing a planned checkpoint (8192) makes that
+// captured for it: past the producer's command end (11328) or a boundary planned
+// before it (11072), not at 9696; sharing a planned checkpoint (12288) makes that
 // one a junction. (The producer resumes off the chunk grid, at 1056.)
 void testLateSiblingBoundaryNeedsAWholeDraftWindow() {
   test::EngineHarness h({.pages = 2048});
@@ -434,20 +434,21 @@ void testLateSiblingBoundaryNeedsAWholeDraftWindow() {
   Executor &executor = h.model;
   Events &events = h.events;
   engine::Engine &engine = h.engine;
-  std::vector<uint32_t> prompt(12001);
+  std::vector<uint32_t> prompt(16449);
   std::iota(prompt.begin(), prompt.end(), 1);
-  const auto branch = [&](uint32_t shared, uint32_t first) {
+  const auto branch = [&](uint32_t shared, uint32_t first, uint32_t suffix = 200) {
     std::vector<uint32_t> result(prompt.begin(), prompt.begin() + shared);
-    result.resize(shared + 200);
+    result.resize(shared + suffix);
     std::iota(result.begin() + shared, result.end(), first);
     return result;
   };
   // Its replay point is where the producer resumes, and another
-  // conversation's KV goes on with the prompt to 6400, where the producer
-  // plans a junction; that conversation's checkpoint at 4096 is evicted.
+  // conversation's KV goes on with the prompt to 10496, where the producer
+  // plans a junction; that conversation's checkpoint at 8192 is evicted.
   engine.submit(request(1, std::vector<uint32_t>(prompt.begin(), prompt.begin() + 1057)));
   h.runUntilIdle();
-  engine.submit(request(2, branch(6400, 900'000)));
+  // Leave a full chunk past 8192 so the checkpoint exists before eviction.
+  engine.submit(request(2, branch(10496, 900'000, 2048)));
   h.runUntilIdle();
   require(test::evictStep(resources).gave() &&
               resources.snapshot().stateCache.checkpointEntries == 0,
@@ -457,15 +458,15 @@ void testLateSiblingBoundaryNeedsAWholeDraftWindow() {
   tickUntil(h, now,
             [&] {
               return !engine.commandInFlight() && executor.requests.contains(3) &&
-                     executor.requests.at(3).position == 3104;
+                     executor.requests.at(3).position == 5152;
             },
             "the producer did not run its first command");
   executor.holdPrefillUntil = std::make_shared<std::atomic<bool>>(false);
   static_cast<void>(tickAt(h, now++));
-  require(engine.commandInFlight() && executor.requests.at(3).position == 5152,
+  require(engine.commandInFlight() && executor.requests.at(3).position == 9248,
           "the producer's command did not pass its checkpoint");
   const std::array<std::pair<uint64_t, uint32_t>, 4> siblings{
-      {{4, 5600}, {5, 6976}, {6, 7232}, {7, 8192}}};
+      {{4, 9696}, {5, 11072}, {6, 11328}, {7, 12288}}};
   for (const auto &[id, shared] : siblings)
     engine.submit(request(id, branch(shared, 1'000'000 * static_cast<uint32_t>(id))));
   // The command's completion plans the siblings' boundaries.
@@ -478,36 +479,36 @@ void testLateSiblingBoundaryNeedsAWholeDraftWindow() {
                          return boundary.boundary == tokens;
                        });
   };
-  require(!engine.commandInFlight() && !planned(5600) && planned(6400) && planned(6976) &&
-              planned(7232) && planned(8192),
+  require(!engine.commandInFlight() && !planned(9696) && planned(10496) && planned(11072) &&
+              planned(11328) && planned(12288),
           "late siblings' boundaries ignored the draft window");
   tickUntil(h, now, [&] { return idle(engine); }, "the requests did not finish");
   const auto start = [&](uint64_t id) {
     const auto found = std::find(events.startIds.begin(), events.startIds.end(), id);
     return events.starts.at(static_cast<size_t>(found - events.startIds.begin()));
   };
-  require(start(3) == 1056 && start(4) == 4096 && start(5) == 6976 && start(6) == 7232 &&
-              start(7) == 8192,
+  require(start(3) == 1056 && start(4) == 8192 && start(5) == 11072 && start(6) == 11328 &&
+              start(7) == 12288,
           "a late sibling did not resume from the producer's state it shares");
   const auto counters = engine.snapshot();
   require(counters.checkpointPublications == 2 && events.completedCount == 7 &&
               events.failedCount == 0 &&
-              resources.lookup(branch(8192, 2'000'000), {}).resumeBoundary() == 8192,
+              resources.lookup(branch(12288, 2'000'000), {}).resumeBoundary() == 12288,
           "the checkpoint a late sibling shares was not published as a junction");
 }
 
 // A late sibling sharing the producer's prompt up to its planned checkpoint
-// (6144) or past it (6784) gets that checkpoint, or a junction after it, as its
+// (12288) or past it (12928) gets that checkpoint, or a junction after it, as its
 // junction; the producer's next command ends there, and a junction past the
 // checkpoint takes its place, so the command does not capture the checkpoint.
 void testLateSiblingJunctionAtOrPastAPlannedCheckpoint() {
-  for (const uint32_t shared : {6144u, 6784u}) {
-    test::EngineHarness h({.pages = 2048, .engine = {.prefillCheckpointTokens = 2048}});
+  for (const uint32_t shared : {12288u, 12928u}) {
+    test::EngineHarness h({.pages = 2048});
     engine::Cache &resources = h.cache;
     Executor &executor = h.model;
     Events &events = h.events;
     engine::Engine &engine = h.engine;
-    std::vector<uint32_t> prompt(12001);
+    std::vector<uint32_t> prompt(20545);
     std::iota(prompt.begin(), prompt.end(), 1);
     const auto branch = [&](uint32_t first) {
       std::vector<uint32_t> result(prompt.begin(), prompt.begin() + shared);
@@ -522,12 +523,12 @@ void testLateSiblingJunctionAtOrPastAPlannedCheckpoint() {
     tickUntil(h, now,
               [&] {
                 return !engine.commandInFlight() && executor.requests.contains(2) &&
-                       executor.requests.at(2).position == 3104;
+                       executor.requests.at(2).position == 5152;
               },
               "the producer did not run its first command");
     executor.holdPrefillUntil = std::make_shared<std::atomic<bool>>(false);
     static_cast<void>(tickAt(h, now++));
-    require(engine.commandInFlight() && executor.requests.at(2).position == 5152,
+    require(engine.commandInFlight() && executor.requests.at(2).position == 9248,
             "the producer's command did not pass its checkpoint");
     engine.submit(request(3, branch(1'000'000)));
     *executor.holdPrefillUntil = true;
@@ -538,7 +539,7 @@ void testLateSiblingJunctionAtOrPastAPlannedCheckpoint() {
                              return capture.requestId == 2 && capture.tokens == tokens;
                            });
     };
-    require(captured(6144) == (shared == 6144 ? 1 : 0) && captured(shared) == 1,
+    require(captured(12288) == (shared == 12288 ? 1 : 0) && captured(shared) == 1,
             "the producer captured a checkpoint its junction retires at once");
     const auto counters = engine.snapshot();
     require(events.completedCount == 3 && events.failedCount == 0 &&
@@ -1109,20 +1110,20 @@ void testASecondConversationResumesAtAShortHeadWhateverTheFirstMessage() {
 
 // A conversation's head often ends in text of its own, as an agent's system prompt ends in its environment block (its
 // working directory, its git status). A second conversation whose prompt first differs inside the first's last head
-// page shares no state there: heads of 3,010 tokens, whose state is at 3,008, and first differences at 2,980 and 2,995.
-// The head's state keeps the lane's last prefill checkpoint below it cached, at 2,048, one more cached state beside the
+// page shares no state there: heads of 5,058 tokens, whose state is at 5,056, and first differences at 5,028 and 5,043.
+// The head's state keeps the lane's last prefill checkpoint below it cached, at 4,096, one more cached state beside the
 // head's and the replay point's, and the second conversation resumes there instead of at 0. One whose head's state lies
-// below its first difference (2,990 tokens, the state at 2,976) resumes at the head. With decode captures and without.
+// below its first difference (5,038 tokens, the state at 5,024) resumes at the head. With decode captures and without.
 void testAConversationWhoseHeadEndsDifferentlyResumesBelowIt() {
-  constexpr uint32_t kCheckpoint = 2048;
+  constexpr uint32_t kCheckpoint = 4096;
   for (const bool captures : {false, true})
     for (const auto &[headTokens, differs] :
-         std::initializer_list<std::pair<uint32_t, uint32_t>>{{3010, 2980}, {3010, 2995}, {2990, 2980}}) {
+         std::initializer_list<std::pair<uint32_t, uint32_t>>{{5058, 5028}, {5058, 5043}, {5038, 5028}}) {
       test::EngineHarness h({.pages = 1024, .engine = {.prefillCheckpointTokens = kCheckpoint}});
       h.model.decodeStateCaptures = captures;
       h.model.decodeFinishes = false;
       const auto conversation = [&](uint64_t id, uint32_t session, uint32_t output) {
-        std::vector<uint32_t> prompt(headTokens + 1500);
+        std::vector<uint32_t> prompt(headTokens + 3548);
         std::iota(prompt.begin(), prompt.end(), 1);
         // The session's own tokens from its first difference on, the head's end among them.
         for (uint32_t index = differs; index < prompt.size(); ++index)
@@ -1152,8 +1153,8 @@ void testAConversationWhoseHeadEndsDifferentlyResumesBelowIt() {
 // A new agent session in another directory: the same tools, one long block, and the same system prompt but for its
 // environment block at the end (the working directory, the git status), from 300 tokens before the head's end, below
 // the head's state. It resumes at the last checkpoint the first session's head state kept below it, instead of 0: at
-// most the checkpoints' spacing below the head's state (4,096 tokens), or 6,144 where the first session's prompt ends
-// within a prefill chunk (2,048 tokens) of the checkpoint past that one, which then is not planned. A later session in
+// most the checkpoints' spacing below the head's state (4,096 tokens), or 8,192 where the first session's prompt ends
+// within a prefill chunk (4,096 tokens) of the checkpoint past that one, which then is not planned. A later session in
 // the first directory resumes at the head's state. Heads and first messages of Claude Code's sizes (27,584 and 2,236
 // tokens) and smaller ones (13,000 and 2,000; 8,500 and 1,500, whose prompt ends too close to a checkpoint at 8,192).
 void testANewSessionInAnotherDirectoryResumesBelowItsHead() {
@@ -1162,7 +1163,7 @@ void testANewSessionInAnotherDirectoryResumesBelowItsHead() {
     uint32_t message = 0;
     uint32_t checkpoint = 0;
   };
-  for (const Session &sizes : {Session{27'584, 2'236, 24'576}, Session{13'000, 2'000, 12'288},
+  for (const Session &sizes : {Session{27'584, 2'236, 24'576}, Session{13'000, 2'000, 8'192},
                                Session{8'500, 1'500, 4'096}}) {
     test::EngineHarness h({.pages = 2048});
     // A session's first request: the tools and the system prompt, whose last 300 tokens are its directory's, and a
@@ -1197,13 +1198,13 @@ void testANewSessionInAnotherDirectoryResumesBelowItsHead() {
 
 // A command that reaches a checkpoint and then the head's end captures both, since the head's state keeps the
 // checkpoint, where it passes a checkpoint on its way to a junction. A conversation resumed at a state of 1,024 tokens
-// prefills from there, its command from 3,072 reaching the checkpoint at 4,096 and the head's state at 4,512, and the
-// next conversation, whose head first differs at 4,500, resumes at that checkpoint.
+// prefills from there, its command from 5,120 reaching the checkpoint at 8,192 and the head's state at 8,608, and the
+// next conversation, whose head first differs at 8,596, resumes at that checkpoint.
 void testACommandCapturesTheCheckpointBeforeTheHead() {
-  constexpr uint32_t kHead = 4530;
+  constexpr uint32_t kHead = 8626;
   test::EngineHarness h({.pages = 1024});
   const auto conversation = [&](uint64_t id, uint32_t differs, uint32_t session) {
-    std::vector<uint32_t> prompt(kHead + 2500);
+    std::vector<uint32_t> prompt(kHead + 4548);
     std::iota(prompt.begin(), prompt.end(), 1);
     for (uint32_t index = differs; index < prompt.size(); ++index)
       prompt[index] = session + index;
@@ -1218,10 +1219,10 @@ void testACommandCapturesTheCheckpointBeforeTheHead() {
   h.engine.submit(conversation(2, kHead, 20'000));
   h.runUntil([&] { return idle(h.engine); }, "the first conversation did not complete");
   require(h.events.starts.back() == 1024, "the first conversation did not resume at 1,024");
-  const uint32_t checkpoint = engine::kPrefillCheckpointTokens;
-  require(checkpoint == 4096 && 3072 + model::ExecutionLimits::prefillTokenBudget > kHead,
+  const uint32_t checkpoint = 2 * engine::kPrefillCheckpointTokens;
+  require(checkpoint == 8192 && 5120 + model::ExecutionLimits::prefillTokenBudget > kHead,
           "the checkpoint and the head's end do not lie in one command");
-  h.engine.submit(conversation(3, 4500, 30'000));
+  h.engine.submit(conversation(3, 8596, 30'000));
   h.runUntil([&] { return idle(h.engine); }, "the second conversation did not complete");
   require(h.events.starts.back() == checkpoint, "the conversation whose head differs resumed from " +
                                                     std::to_string(h.events.starts.back()) +
@@ -1229,16 +1230,18 @@ void testACommandCapturesTheCheckpointBeforeTheHead() {
 }
 
 // The agent run whose next conversation missed its head (Claude Code on Inkling-2-Mini): a conversation's first turn
-// prefills a head of 3,010 tokens and the rest of its prompt while a short side request decodes beside it, its later
+// prefills a head of 5,058 tokens and the rest of its prompt while a short side request decodes beside it, its later
 // turns render each reply back, one reply of 1,095 tokens, and then come a conversation sharing the whole head and one
 // whose head first differs inside its last page. The first resumes at the head's last whole page, the second at the
 // checkpoint the head's state kept below it. With decode captures (reply states) and without, with the KV cache's room
 // for every turn and with fewer pages.
 void testConversationsAfterRepliesResumeAtTheHeadOrBelowIt() {
-  constexpr uint32_t kHead = 3010;
-  constexpr uint32_t kCheckpoint = 2048;
+  constexpr uint32_t kHead = 5058;
+  constexpr uint32_t kCheckpoint = 4096;
   for (const bool captures : {false, true})
-    for (const uint32_t pages : {1024U, 420U}) {
+    // Preserve the tight fixture's room beyond turn one. Its head and
+    // message together use one more 4096-token chunk (128 pages).
+    for (const uint32_t pages : {1024U, 420U + 128U}) {
       test::EngineHarness h({.pages = pages, .engine = {.prefillCheckpointTokens = kCheckpoint}});
       h.model.decodeStateCaptures = captures;
       h.model.decodeFinishes = false;
@@ -1246,7 +1249,7 @@ void testConversationsAfterRepliesResumeAtTheHeadOrBelowIt() {
       engine::Engine &engine = h.engine;
       // A conversation's first turn, its tokens its own from `differs` on.
       const auto conversation = [&](uint64_t id, uint32_t differs, uint32_t session, uint32_t output) {
-        std::vector<uint32_t> prompt(kHead + 1500);
+        std::vector<uint32_t> prompt(kHead + 3548);
         std::iota(prompt.begin(), prompt.end(), 1);
         for (uint32_t index = differs; index < prompt.size(); ++index)
           prompt[index] = session + index;
@@ -1277,7 +1280,7 @@ void testConversationsAfterRepliesResumeAtTheHeadOrBelowIt() {
       require(events.starts.back() == head, variant + ": the conversation sharing the head resumed from " +
                                                 std::to_string(events.starts.back()) + ", not its head's " +
                                                 std::to_string(head));
-      engine.submit(conversation(id + 1, 2995, 40'000, 8));
+      engine.submit(conversation(id + 1, 5043, 40'000, 8));
       h.runUntil([&] { return idle(engine); }, "the conversation whose head differs did not complete");
       require(events.starts.back() == kCheckpoint, variant + ": the conversation whose head differs resumed from " +
                                                        std::to_string(events.starts.back()) + ", not the checkpoint's " +
@@ -1891,23 +1894,35 @@ void testEndedReplyCheckpointIsDroppedAtTheWall() {
 // reclaims while its lane holds it, is written to the SSD tier, and a request
 // that shares the prompt past it resumes there.
 void testPrefillCheckpointIsWrittenAtTheWall() {
-  test::EngineHarness h({.pages = 256, .extentPages = 1, .engine = {.prefillCheckpointTokens = 2048}});
-  h.storage.budgetPages = 170;
+  // Charge KV and captured states to the same budget. Even after the filler
+  // is gone, the prompt's 285 pages fit only once the checkpoint leaves RAM.
+  constexpr uint32_t tokens = 9096;
+  constexpr uint32_t pages = (tokens + KvCache::pageTokens - 1) / KvCache::pageTokens;
+  constexpr uint64_t pageBytes = 16;
+  test::EngineHarness h({.pages = 512, .pageBytes = pageBytes, .extentPages = 1,
+                         .engine = {.prefillCheckpointTokens = 4096},
+                         .memory = test::FakeMemory::Config{}, .limits = {.limitBytes = pages * pageBytes}});
   Events &events = h.events;
   engine::Engine &engine = h.engine;
   h.model.restoreControl->ready = true;
   double now = 1;
   fillToTheWall(h, now);
-  std::vector<uint32_t> prompt(5000);
+  const auto offloads = h.cache.snapshot().stateCache.offloads;
+  std::vector<uint32_t> prompt(tokens);
   std::iota(prompt.begin(), prompt.end(), 1);
   engine.submit(conversationTurn(2, prompt, 1));
   tickUntil(h, now, [&] { return idle(engine); }, "the turn did not complete");
-  std::vector<uint32_t> shared(prompt.begin(), prompt.begin() + 4500);
-  shared.resize(4700, 9);
+  require(events.completedCount == 2 && events.failedCount == 0 &&
+              h.cache.snapshot().stateCache.offloads == offloads + 1,
+          "the prompt did not complete with one state written at the wall");
+  const uint32_t reads = h.model.diskReads;
+  std::vector<uint32_t> shared(prompt.begin(), prompt.begin() + 8596);
+  shared.resize(8796, 9);
   engine.submit(request(3, shared));
   tickUntil(h, now, [&] { return idle(engine); }, "the sharing request did not complete");
-  require(events.starts.back() == 2048,
-          "reclaim dropped a prefill checkpoint rather than writing it");
+  require(events.completedCount == 3 && events.failedCount == 0 &&
+              events.starts.back() == 4096 && h.model.diskReads == reads + 1,
+          "the sharing request did not read the prefill checkpoint from disk");
 }
 
 // An identical retry, in sequence or concurrently, resumes from the replay
@@ -2321,8 +2336,8 @@ void testSharedPrefillBoundaryStopsAtTheFirstDifferentImage() {
 }
 
 // One prefill chunk that every caller's prompt shares, then 65 tokens of
-// `token`: the replay state lands at 2112. A prompt branching off a cached
-// one at the end of the chunk plans a junction there, a draft window past
+// `token`: the replay state lands at 4160. A prompt branching off a cached
+// one at the end of the chunk plans a junction there, two draft windows past
 // the start.
 std::vector<uint32_t> branchPrompt(uint32_t token) {
   std::vector<uint32_t> prompt(model::ExecutionLimits::prefillTokenBudget);
@@ -2335,7 +2350,7 @@ std::vector<uint32_t> branchPrompt(uint32_t token) {
 // its own publishes the junction at the branch point, then its own latest
 // replay state.
 void testOneRequestPublishesJunctionAndLatestReplayState() {
-  test::EngineHarness h({.pages = 256, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  test::EngineHarness h({.pages = 512, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   Executor &executor = h.model;
   engine::Engine &engine = h.engine;
 
@@ -2346,9 +2361,9 @@ void testOneRequestPublishesJunctionAndLatestReplayState() {
 
   const DraftContextPlan &plan = executor.plans.at(6);
   const auto snapshot = engine.snapshot();
-  require(plan.boundaries.size() == 3 && plan.boundaries[0].boundary == 2048 &&
-              plan.boundaries[1].boundary == 2112 &&
-              plan.boundaries[2].boundary == 2113,
+  require(plan.boundaries.size() == 3 && plan.boundaries[0].boundary == 4096 &&
+              plan.boundaries[1].boundary == 4160 &&
+              plan.boundaries[2].boundary == 4161,
           "junction, latest replay state, and active end were not ordered");
   require(executor.reservations == 3 && snapshot.junctionMaterializations == 1 &&
               snapshot.replayStatePublications == 2 &&
@@ -2409,7 +2424,7 @@ void testLazyJunctionNeedsADraftWindowOfGain() {
 // junction state this same request published one command earlier.
 void testLatestReplayDenialRecyclesOlderStateNotTheJunction() {
   GovernedHost host;
-  test::EngineHarness h({.pages = 256,
+  test::EngineHarness h({.pages = 512,
                          .engine = host.connect({}),
                          .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   engine::Cache &resources = h.cache;
@@ -2441,9 +2456,9 @@ void testLatestReplayDenialRecyclesOlderStateNotTheJunction() {
 
   const DraftContextPlan &plan = executor.plans.at(8);
   const auto snapshot = engine.snapshot();
-  require(plan.boundaries.size() == 3 && plan.boundaries[0].boundary == 2048 &&
-              plan.boundaries[1].boundary == 2112 &&
-              plan.boundaries[2].boundary == 2113,
+  require(plan.boundaries.size() == 3 && plan.boundaries[0].boundary == 4096 &&
+              plan.boundaries[1].boundary == 4160 &&
+              plan.boundaries[2].boundary == 4161,
           "the plan did not keep its boundaries");
   require(executor.deniedReservations == 0 &&
               snapshot.recycledStatePublications == 1 &&
@@ -2459,8 +2474,8 @@ void testLatestReplayDenialRecyclesOlderStateNotTheJunction() {
   const uint32_t restored = executor.restored;
   engine.submit(request(9, branchPrompt(999)));
   h.runUntilIdle();
-  require(executor.restored == restored + 2048 &&
-              events.starts.back() == 2048,
+  require(executor.restored == restored + 4096 &&
+              events.starts.back() == 4096,
           "latest-state denial discarded the independent junction state");
   engine.submit(request(71, std::vector<uint32_t>(65, 7000)));
   h.runUntilIdle();
@@ -2471,7 +2486,7 @@ void testLatestReplayDenialRecyclesOlderStateNotTheJunction() {
 }
 
 void testCancellationAfterJunctionDiscardsLaterState() {
-  test::EngineHarness h({.pages = 256, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  test::EngineHarness h({.pages = 512, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   Executor &executor = h.model;
   engine::Engine &engine = h.engine;
 
@@ -2487,7 +2502,7 @@ void testCancellationAfterJunctionDiscardsLaterState() {
           "junction publication did not land in the first command");
   engine.cancel(10, 0.0);
   h.runUntilIdle();
-  // The 2112 boundary is dropped with the lane: no reservation, no failure
+  // The 4160 boundary is dropped with the lane: no reservation, no failure
   // counted, and the junction state stays cached.
   const auto cancelled = engine.snapshot();
   require(executor.reservationAttempts == 2 &&
@@ -3635,9 +3650,9 @@ void testInvalidConfigIsRefused() {
             "decode share must be nonnegative and finite");
   // The contended floor is a power of two the scheduler can halve to (zero:
   // the bootstrap's GPU-family default), and the isolated bound positive.
-  for (const uint32_t rows : {32U, 96U, 4096U})
+  for (const uint32_t rows : {32U, 96U, 2 * model::ExecutionLimits::prefillTokenBudget})
     refused([rows](EngineConfig &config) { config.contendedPrefillRows = rows; },
-            "the contended prefill floor must be a power of two");
+            "the contended prefill floor must be a power of two in [64, 4096]");
   refused([](EngineConfig &config) { config.prefillCommandMilliseconds = 0.0; },
           "the isolated prefill bound must be positive");
 }

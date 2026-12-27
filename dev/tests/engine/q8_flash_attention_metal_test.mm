@@ -894,90 +894,92 @@ void requireIdentical(const std::string &pipeline, const Case &data,
 // keys.
 void treeAgainstChains(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipelines &pipelines, Shape shape,
                        uint32_t committed, uint32_t splits, bool qualityGate) {
-  constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
-  constexpr std::array<int, kRows> kParents{-1, 0, 1, 2, 0, 4, 1, 6};
-  std::vector<SplashTreeRow> tree;
-  for (uint32_t row = 0; row < kRows; ++row) {
-    const int parent = kParents[row];
-    tree.push_back(parent < 0 ? SplashTreeRow{1u, SPLASH_TREE_ROOT, 0}
-                              : SplashTreeRow{tree[parent].ancestors | 1u << row, static_cast<uint16_t>(parent),
-                                              static_cast<uint16_t>(tree[parent].depth + 1)});
-  }
-  const uint32_t anchor = committed, history = anchor / kBlockTokens;
-  // Tree row t's selection of position blocks: past kQsaTopBlocks complete
-  // blocks some of the history's by page and some of the block's by row, and
-  // its tail; up to there every block up to its own.
-  const auto selects = [&](uint32_t t, uint32_t block) {
-    const uint32_t complete = (anchor + tree[t].depth + 1) / kBlockTokens;
-    if (complete <= kQsaTopBlocks || block >= complete) return block <= complete;
-    const uint32_t page = block / 8;
-    return block >= history ? (block + t) % 2 == 0 : page % 5 == 0 || (page % 3 == 1 && block % 8 == (t + page) % 8);
-  };
-  // A case's bitmaps and row masks, row r taking tree row of[r]'s selection.
-  const auto setMasks = [&](Case &data, const std::vector<uint32_t> &of) {
-    data.maskWords = (data.params.committed_tokens + data.params.row_bound) / kBlockTokens / 32 + 2;
-    data.mask.assign(uint64_t{data.params.row_bound} * data.maskWords, 0u);
-    data.rowMasks.assign(data.params.row_bound, 0u);
-    for (uint32_t r = 0; r < data.params.row_bound; ++r) {
-      uint32_t *bits = data.mask.data() + uint64_t{r} * data.maskWords;
-      for (uint32_t block = 0; block < history; ++block)
-        if (selects(of[r], block)) bits[block / 32] |= 1u << (block % 32);
-      uint32_t depth = 0;
-      for (uint32_t rest = data.tree[r].ancestors; rest; rest &= rest - 1, ++depth) {
-        if (!selects(of[r], (anchor + depth) / kBlockTokens)) continue;
-        const uint32_t slot = std::countr_zero(rest), block = (anchor + slot) / kBlockTokens;
-        data.rowMasks[r] |= 1u << slot;
-        bits[block / 32] |= 1u << (block % 32);
-      }
+  @autoreleasepool {
+    constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
+    constexpr std::array<int, kRows> kParents{-1, 0, 1, 2, 0, 4, 1, 6};
+    std::vector<SplashTreeRow> tree;
+    for (uint32_t row = 0; row < kRows; ++row) {
+      const int parent = kParents[row];
+      tree.push_back(parent < 0 ? SplashTreeRow{1u, SPLASH_TREE_ROOT, 0}
+                                : SplashTreeRow{tree[parent].ancestors | 1u << row, static_cast<uint16_t>(parent),
+                                                static_cast<uint16_t>(tree[parent].depth + 1)});
     }
-  };
-  const std::string name = pipelines.splitName + "_tree_chains";
-  Case whole = makeCase(device, shape, committed, kRows, splits);
-  whole.tree = tree;
-  std::vector<uint32_t> own(kRows);
-  for (uint32_t row = 0; row < kRows; ++row) own[row] = row;
-  setMasks(whole, own);
-  fill(whole);
-  const Dispatch treeRun = dispatch(device, queue, pipelines.split, pipelines.reduce, whole, 1);
-  checkOutput(whole, 1, cpuReference(whole, true), cpuReference(whole, false), treeRun.output, qualityGate, name);
-  const auto *treeOut = reinterpret_cast<const BFloat16Bits *>(treeRun.output.data());
-  uint64_t compared = 0, differing = 0;
-  float worst = 0.0f;
-  for (uint32_t leaf = 0; leaf < kRows; ++leaf) {
-    if (std::find(kParents.begin(), kParents.end(), int(leaf)) != kParents.end()) continue;
-    std::vector<uint32_t> path;
-    for (uint32_t rest = tree[leaf].ancestors; rest; rest &= rest - 1) path.push_back(std::countr_zero(rest));
-    const uint32_t rows = static_cast<uint32_t>(path.size());
-    Case chain = makeCase(device, shape, committed, rows, splits);
-    for (uint32_t row = 0; row < rows; ++row)
-      chain.tree.push_back({(2u << row) - 1u, static_cast<uint16_t>(row ? row - 1 : SPLASH_TREE_ROOT),
-                            static_cast<uint16_t>(row)});
-    for (uint32_t slot = 0; slot < committed + rows; ++slot)
-      chain.tokens.push_back(slot < anchor ? slot : anchor + path[slot - anchor]);
-    chain.queryRows = path;
-    setMasks(chain, path);
-    fill(chain);
-    const Dispatch chainRun = dispatch(device, queue, pipelines.split, pipelines.reduce, chain, 1);
-    checkOutput(chain, 1, cpuReference(chain, true), cpuReference(chain, false), chainRun.output, qualityGate,
-                name + "_leaf" + std::to_string(leaf));
-    const auto *chainOut = reinterpret_cast<const BFloat16Bits *>(chainRun.output.data());
-    for (uint32_t head = 0; head < shape.queryHeads(); ++head)
-      for (uint32_t row = 0; row < rows; ++row) {
-        float largest = 0.0f, difference = 0.0f;
-        for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension) {
-          const float a = bfloat16ToFloat(treeOut[whole.outputIndex(0, head, path[row], dimension)]);
-          const float b = bfloat16ToFloat(chainOut[chain.outputIndex(0, head, row, dimension)]);
-          largest = std::max({largest, std::abs(a), std::abs(b)});
-          difference = std::max(difference, std::abs(a - b));
-          differing += a != b;
-          ++compared;
+    const uint32_t anchor = committed, history = anchor / kBlockTokens;
+    // Tree row t's selection of position blocks: past kQsaTopBlocks complete
+    // blocks some of the history's by page and some of the block's by row, and
+    // its tail; up to there every block up to its own.
+    const auto selects = [&](uint32_t t, uint32_t block) {
+      const uint32_t complete = (anchor + tree[t].depth + 1) / kBlockTokens;
+      if (complete <= kQsaTopBlocks || block >= complete) return block <= complete;
+      const uint32_t page = block / 8;
+      return block >= history ? (block + t) % 2 == 0 : page % 5 == 0 || (page % 3 == 1 && block % 8 == (t + page) % 8);
+    };
+    // A case's bitmaps and row masks, row r taking tree row of[r]'s selection.
+    const auto setMasks = [&](Case &data, const std::vector<uint32_t> &of) {
+      data.maskWords = (data.params.committed_tokens + data.params.row_bound) / kBlockTokens / 32 + 2;
+      data.mask.assign(uint64_t{data.params.row_bound} * data.maskWords, 0u);
+      data.rowMasks.assign(data.params.row_bound, 0u);
+      for (uint32_t r = 0; r < data.params.row_bound; ++r) {
+        uint32_t *bits = data.mask.data() + uint64_t{r} * data.maskWords;
+        for (uint32_t block = 0; block < history; ++block)
+          if (selects(of[r], block)) bits[block / 32] |= 1u << (block % 32);
+        uint32_t depth = 0;
+        for (uint32_t rest = data.tree[r].ancestors; rest; rest &= rest - 1, ++depth) {
+          if (!selects(of[r], (anchor + depth) / kBlockTokens)) continue;
+          const uint32_t slot = std::countr_zero(rest), block = (anchor + slot) / kBlockTokens;
+          data.rowMasks[r] |= 1u << slot;
+          bits[block / 32] |= 1u << (block % 32);
         }
-        worst = std::max(worst, difference / (largest / 128.0f));
       }
+    };
+    const std::string name = pipelines.splitName + "_tree_chains";
+    Case whole = makeCase(device, shape, committed, kRows, splits);
+    whole.tree = tree;
+    std::vector<uint32_t> own(kRows);
+    for (uint32_t row = 0; row < kRows; ++row) own[row] = row;
+    setMasks(whole, own);
+    fill(whole);
+    const Dispatch treeRun = dispatch(device, queue, pipelines.split, pipelines.reduce, whole, 1);
+    checkOutput(whole, 1, cpuReference(whole, true), cpuReference(whole, false), treeRun.output, qualityGate, name);
+    const auto *treeOut = reinterpret_cast<const BFloat16Bits *>(treeRun.output.data());
+    uint64_t compared = 0, differing = 0;
+    float worst = 0.0f;
+    for (uint32_t leaf = 0; leaf < kRows; ++leaf) {
+      if (std::find(kParents.begin(), kParents.end(), int(leaf)) != kParents.end()) continue;
+      std::vector<uint32_t> path;
+      for (uint32_t rest = tree[leaf].ancestors; rest; rest &= rest - 1) path.push_back(std::countr_zero(rest));
+      const uint32_t rows = static_cast<uint32_t>(path.size());
+      Case chain = makeCase(device, shape, committed, rows, splits);
+      for (uint32_t row = 0; row < rows; ++row)
+        chain.tree.push_back({(2u << row) - 1u, static_cast<uint16_t>(row ? row - 1 : SPLASH_TREE_ROOT),
+                              static_cast<uint16_t>(row)});
+      for (uint32_t slot = 0; slot < committed + rows; ++slot)
+        chain.tokens.push_back(slot < anchor ? slot : anchor + path[slot - anchor]);
+      chain.queryRows = path;
+      setMasks(chain, path);
+      fill(chain);
+      const Dispatch chainRun = dispatch(device, queue, pipelines.split, pipelines.reduce, chain, 1);
+      checkOutput(chain, 1, cpuReference(chain, true), cpuReference(chain, false), chainRun.output, qualityGate,
+                  name + "_leaf" + std::to_string(leaf));
+      const auto *chainOut = reinterpret_cast<const BFloat16Bits *>(chainRun.output.data());
+      for (uint32_t head = 0; head < shape.queryHeads(); ++head)
+        for (uint32_t row = 0; row < rows; ++row) {
+          float largest = 0.0f, difference = 0.0f;
+          for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension) {
+            const float a = bfloat16ToFloat(treeOut[whole.outputIndex(0, head, path[row], dimension)]);
+            const float b = bfloat16ToFloat(chainOut[chain.outputIndex(0, head, row, dimension)]);
+            largest = std::max({largest, std::abs(a), std::abs(b)});
+            difference = std::max(difference, std::abs(a - b));
+            differing += a != b;
+            ++compared;
+          }
+          worst = std::max(worst, difference / (largest / 128.0f));
+        }
+    }
+    std::cout << name << " committed=" << committed << " values=" << compared << " differing=" << differing
+              << " worst_in_bf16_steps_of_the_row=" << worst << '\n';
+    require(worst <= 1.0f, "a tree row's attention departs from its path's chain by more than its rounding");
   }
-  std::cout << name << " committed=" << committed << " values=" << compared << " differing=" << differing
-            << " worst_in_bf16_steps_of_the_row=" << worst << '\n';
-  require(worst <= 1.0f, "a tree row's attention departs from its path's chain by more than its rounding");
 }
 
 // Lanes of 16, 5, 9 and 12 rows of a verify block's bound, two tiles a lane,
@@ -989,40 +991,42 @@ void treeAgainstChains(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pi
 // at lane x 16) attends another lane's tree or a chain.
 void raggedTrees(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipelines &pipelines, Shape shape,
                  uint32_t committed, uint32_t splits, bool qualityGate) {
-  constexpr uint32_t kBound = SPLASH_TARGET_VERIFY_ROWS;
-  // A chain with a branch off row 2 at row 8, two children a row, a chain
-  // with branches off rows 1 and 4, and two children a row again.
-  const std::array<std::vector<int>, 4> kParents{
-      std::vector<int>{-1, 0, 1, 2, 3, 4, 5, 6, 2, 8, 9, 10, 11, 12, 13, 14}, std::vector<int>{-1, 0, 0, 1, 1},
-      std::vector<int>{-1, 0, 1, 2, 1, 4, 5, 4, 7}, std::vector<int>{-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5}};
-  std::array<DispatchLane, 4> lanes;
-  for (uint32_t lane = 0; lane < lanes.size(); ++lane) {
-    std::vector<SplashTreeRow> &tree = lanes[lane].tree;
-    for (uint32_t row = 0; row < kParents[lane].size(); ++row) {
-      const int parent = kParents[lane][row];
-      tree.push_back(parent < 0 ? SplashTreeRow{1u, SPLASH_TREE_ROOT, 0}
-                                : SplashTreeRow{tree[parent].ancestors | 1u << row, static_cast<uint16_t>(parent),
-                                                static_cast<uint16_t>(tree[parent].depth + 1)});
+  @autoreleasepool {
+    constexpr uint32_t kBound = SPLASH_TARGET_VERIFY_ROWS;
+    // A chain with a branch off row 2 at row 8, two children a row, a chain
+    // with branches off rows 1 and 4, and two children a row again.
+    const std::array<std::vector<int>, 4> kParents{
+        std::vector<int>{-1, 0, 1, 2, 3, 4, 5, 6, 2, 8, 9, 10, 11, 12, 13, 14}, std::vector<int>{-1, 0, 0, 1, 1},
+        std::vector<int>{-1, 0, 1, 2, 1, 4, 5, 4, 7}, std::vector<int>{-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5}};
+    std::array<DispatchLane, 4> lanes;
+    for (uint32_t lane = 0; lane < lanes.size(); ++lane) {
+      std::vector<SplashTreeRow> &tree = lanes[lane].tree;
+      for (uint32_t row = 0; row < kParents[lane].size(); ++row) {
+        const int parent = kParents[lane][row];
+        tree.push_back(parent < 0 ? SplashTreeRow{1u, SPLASH_TREE_ROOT, 0}
+                                  : SplashTreeRow{tree[parent].ancestors | 1u << row, static_cast<uint16_t>(parent),
+                                                  static_cast<uint16_t>(tree[parent].depth + 1)});
+      }
+      lanes[lane].rows = uint32_t(tree.size());
     }
-    lanes[lane].rows = uint32_t(tree.size());
-  }
-  Case data = makeCase(device, shape, committed, kBound, splits);
-  fill(data);
-  const std::string name = pipelines.splitName + "_ragged_trees";
-  const Dispatch packed = dispatch(device, queue, pipelines.split, pipelines.reduce, data, lanes);
-  const uint64_t rowBytes = uint64_t{shape.queryHeads()} * kHeadDimension * sizeof(BFloat16Bits);
-  uint64_t first = 0;
-  for (uint32_t lane = 0; lane < lanes.size(); ++lane) {
-    const Dispatch alone =
-        dispatch(device, queue, pipelines.split, pipelines.reduce, data, std::span(lanes).subspan(lane, 1));
-    Case reference = makeCase(device, shape, committed, lanes[lane].rows, splits);
-    reference.tree = lanes[lane].tree;
-    fill(reference);
-    checkOutput(reference, 1, cpuReference(reference, true), cpuReference(reference, false), alone.output,
-                qualityGate, name + "_lane" + std::to_string(lane));
-    require(!std::memcmp(packed.output.data() + first * rowBytes, alone.output.data(), lanes[lane].rows * rowBytes),
-            name + ": lane " + std::to_string(lane) + " of a packed step attends otherwise than alone");
-    first += lanes[lane].rows;
+    Case data = makeCase(device, shape, committed, kBound, splits);
+    fill(data);
+    const std::string name = pipelines.splitName + "_ragged_trees";
+    const Dispatch packed = dispatch(device, queue, pipelines.split, pipelines.reduce, data, lanes);
+    const uint64_t rowBytes = uint64_t{shape.queryHeads()} * kHeadDimension * sizeof(BFloat16Bits);
+    uint64_t first = 0;
+    for (uint32_t lane = 0; lane < lanes.size(); ++lane) {
+      const Dispatch alone =
+          dispatch(device, queue, pipelines.split, pipelines.reduce, data, std::span(lanes).subspan(lane, 1));
+      Case reference = makeCase(device, shape, committed, lanes[lane].rows, splits);
+      reference.tree = lanes[lane].tree;
+      fill(reference);
+      checkOutput(reference, 1, cpuReference(reference, true), cpuReference(reference, false), alone.output,
+                  qualityGate, name + "_lane" + std::to_string(lane));
+      require(!std::memcmp(packed.output.data() + first * rowBytes, alone.output.data(), lanes[lane].rows * rowBytes),
+              name + ": lane " + std::to_string(lane) + " of a packed step attends otherwise than alone");
+      first += lanes[lane].rows;
+    }
   }
 }
 
@@ -1050,40 +1054,42 @@ void runCase(id<MTLDevice> device, id<MTLCommandQueue> queue,
              uint32_t committed, uint32_t activeRows, uint32_t width,
              bool qualityGate = true, uint32_t splits = 32,
              bool qsa = false, bool tree = false, void (*prepare)(Case &) = nullptr) {
-  require(width >= 1 && width <= 4 && activeRows >= 1 && activeRows <= kRows &&
-              splits <= kAttentionMaximumSplits,
-          "invalid attention case");
-  Case data = makeCase(device, shape, committed, activeRows, splits);
-  if (prepare) prepare(data);
-  fill(data);
-  if (qsa) setQsaMask(data);
-  if (tree) {
-    // Siblings at every depth past the anchor's: row r follows kParents[r].
-    constexpr std::array<uint32_t, kRows> kParents{0, 0, 0, 1, 2, 3, 1, 4};
-    for (uint32_t row = 0; row < activeRows; ++row) {
-      const SplashTreeRow parent = row ? data.tree[kParents[row]] : SplashTreeRow{0, SPLASH_TREE_ROOT, 0};
-      data.tree.push_back({(row ? parent.ancestors : 0u) | 1u << row,
-                           static_cast<uint16_t>(row ? kParents[row] : SPLASH_TREE_ROOT),
-                           static_cast<uint16_t>(row ? parent.depth + 1 : 0)});
+  @autoreleasepool {
+    require(width >= 1 && width <= 4 && activeRows >= 1 && activeRows <= kRows &&
+                splits <= kAttentionMaximumSplits,
+            "invalid attention case");
+    Case data = makeCase(device, shape, committed, activeRows, splits);
+    if (prepare) prepare(data);
+    fill(data);
+    if (qsa) setQsaMask(data);
+    if (tree) {
+      // Siblings at every depth past the anchor's: row r follows kParents[r].
+      constexpr std::array<uint32_t, kRows> kParents{0, 0, 0, 1, 2, 3, 1, 4};
+      for (uint32_t row = 0; row < activeRows; ++row) {
+        const SplashTreeRow parent = row ? data.tree[kParents[row]] : SplashTreeRow{0, SPLASH_TREE_ROOT, 0};
+        data.tree.push_back({(row ? parent.ancestors : 0u) | 1u << row,
+                             static_cast<uint16_t>(row ? kParents[row] : SPLASH_TREE_ROOT),
+                             static_cast<uint16_t>(row ? parent.depth + 1 : 0)});
+      }
+      // Through QSA masks, row masks that leave out some of a path's rows: a
+      // third of the rows its parent, a third itself.
+      if (qsa)
+        for (uint32_t row = 0; row < activeRows; ++row)
+          data.rowMasks.push_back(row % 3 == 1 ? ~(1u << kParents[row]) : row % 3 == 2 ? ~(1u << row) : ~0u);
     }
-    // Through QSA masks, row masks that leave out some of a path's rows: a
-    // third of the rows its parent, a third itself.
-    if (qsa)
-      for (uint32_t row = 0; row < activeRows; ++row)
-        data.rowMasks.push_back(row % 3 == 1 ? ~(1u << kParents[row]) : row % 3 == 2 ? ~(1u << row) : ~0u);
+    const Case oneExtent = oneExtentCopy(device, data);
+    const std::vector<BFloat16Bits> expectedQ8 = cpuReference(data, true);
+    const std::vector<BFloat16Bits> expectedBf16 = cpuReference(data, false);
+    const std::string name = pipelines.splitName + (qsa ? "_qsa" : "") + (tree ? "_tree" : "");
+    const auto run = [&](const Case &c) { return dispatch(device, queue, pipelines.split, pipelines.reduce, c, width); };
+    const Dispatch first = run(data);
+    checkOutput(data, width, expectedQ8, expectedBf16, first.output, qualityGate, name);
+    const Dispatch repeat = run(data);
+    checkOutput(data, width, expectedQ8, expectedBf16, repeat.output, qualityGate,
+                name + "_repeat");
+    requireIdentical(name, data, width, first, repeat, "attention repeat");
+    requireIdentical(name, data, width, first, run(oneExtent), "attention over one extent");
   }
-  const Case oneExtent = oneExtentCopy(device, data);
-  const std::vector<BFloat16Bits> expectedQ8 = cpuReference(data, true);
-  const std::vector<BFloat16Bits> expectedBf16 = cpuReference(data, false);
-  const std::string name = pipelines.splitName + (qsa ? "_qsa" : "") + (tree ? "_tree" : "");
-  const auto run = [&](const Case &c) { return dispatch(device, queue, pipelines.split, pipelines.reduce, c, width); };
-  const Dispatch first = run(data);
-  checkOutput(data, width, expectedQ8, expectedBf16, first.output, qualityGate, name);
-  const Dispatch repeat = run(data);
-  checkOutput(data, width, expectedQ8, expectedBf16, repeat.output, qualityGate,
-              name + "_repeat");
-  requireIdentical(name, data, width, first, repeat, "attention repeat");
-  requireIdentical(name, data, width, first, run(oneExtent), "attention over one extent");
 }
 
 // Isolate the merge from QK/PV: large differences in maxima, cancellation,
@@ -1092,107 +1098,109 @@ void runCase(id<MTLDevice> device, id<MTLCommandQueue> queue,
 void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
                  id<MTLLibrary> library, Shape shape, uint32_t splits,
                  uint32_t activeRows) {
-  const uint32_t m = shape.fusedRows(), d = kHeadDimension;
-  auto partials = makeBuffer(device, uint64_t{shape.kvHeads} * splits * m * d * 4);
-  auto stats = makeBuffer(device, uint64_t{shape.kvHeads} * splits * m * 2 * 4);
-  auto *p = static_cast<float *>(partials.contents);
-  auto *t = static_cast<float *>(stats.contents);
-  for (uint32_t head = 0; head < shape.kvHeads; ++head)
-    for (uint32_t split = 0; split < splits; ++split)
-      for (uint32_t row = 0; row < m; ++row) {
-        const uint64_t index = shape.partialRow(head, splits, split, row);
-        const bool active = row / shape.queryHeadsPerKvHead < activeRows;
-        // Alternate underflow-scale differences and fractional exp weights.
-        const float spacing = row % 2 ? 0.25f : 500.0f;
-        t[index * 2] = active ? float(int(split % 5) - 2) * spacing : -INFINITY;
-        t[index * 2 + 1] = active ? 1.0f + float(split % 7) : 0.0f;
-        for (uint32_t dim = 0; dim < d; ++dim)
-          p[index * d + dim] = float(int((split * 71 + dim * 37 + row * 13) % 257) - 128) * 0.125f;
-      }
-  // The merge of the partials into a poisoned output of a tile's rows, gated
-  // by gates of +inf; a sparse reduce without lists binds another buffer of
-  // the dispatch for their counts, of which it reads nothing.
-  id<MTLBuffer> layout = makeBuffer(device, sizeof(SplashLaneRows));
-  *static_cast<SplashLaneRows *>(layout.contents) = {0, activeRows};
-  id<MTLBuffer> packed = identityGates(device, shape, kRows);
-  const auto reduce = [&](const SplashAttentionParams &params) {
-    id<MTLBuffer> output = makeBuffer(device, uint64_t{kRows} * shape.queryHeads() * d * 2);
-    std::memset(output.contents, 0xa5, output.length);
-    id<MTLCommandBuffer> command = [queue commandBuffer];
-    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-    [encoder setComputePipelineState:makePipeline(device, library, shape.reduce())];
-    [encoder setBuffer:partials offset:0 atIndex:0];
-    [encoder setBuffer:stats offset:0 atIndex:1];
-    [encoder setBuffer:packed offset:0 atIndex:2];
-    for (NSUInteger index = 3; index < 6; ++index)
-      [encoder setBuffer:output offset:0 atIndex:index];
-    [encoder setBuffer:layout offset:0 atIndex:6];
-    NSUInteger paramsIndex = 7;
-    if (shape.sparse())
-      [encoder setBuffer:partials offset:0 atIndex:paramsIndex++];
-    [encoder setBytes:&params length:sizeof(params) atIndex:paramsIndex];
-    [encoder dispatchThreadgroups:MTLSizeMake(shape.kvHeads, m, 1)
-           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [encoder endEncoding];
-    finish(command);
-    return output;
-  };
-  // The fp64 merge of each active row, and the poison kept in the inactive
-  // rows: fused row `row` of KV head `head` is query head head x group +
-  // row % group of output row row / group.
-  const auto check = [&](id<MTLBuffer> output) {
-    const auto *out = static_cast<const BFloat16Bits *>(output.contents);
+  @autoreleasepool {
+    const uint32_t m = shape.fusedRows(), d = kHeadDimension;
+    auto partials = makeBuffer(device, uint64_t{shape.kvHeads} * splits * m * d * 4);
+    auto stats = makeBuffer(device, uint64_t{shape.kvHeads} * splits * m * 2 * 4);
+    auto *p = static_cast<float *>(partials.contents);
+    auto *t = static_cast<float *>(stats.contents);
     for (uint32_t head = 0; head < shape.kvHeads; ++head)
-      for (uint32_t row = 0; row < m; ++row) {
-        const uint64_t offset = (uint64_t{row / shape.queryHeadsPerKvHead} * shape.queryHeads() +
-                                 head * shape.queryHeadsPerKvHead + row % shape.queryHeadsPerKvHead) *
-                                d;
-        const bool active = row / shape.queryHeadsPerKvHead < activeRows;
-        if (!active) {
+      for (uint32_t split = 0; split < splits; ++split)
+        for (uint32_t row = 0; row < m; ++row) {
+          const uint64_t index = shape.partialRow(head, splits, split, row);
+          const bool active = row / shape.queryHeadsPerKvHead < activeRows;
+          // Alternate underflow-scale differences and fractional exp weights.
+          const float spacing = row % 2 ? 0.25f : 500.0f;
+          t[index * 2] = active ? float(int(split % 5) - 2) * spacing : -INFINITY;
+          t[index * 2 + 1] = active ? 1.0f + float(split % 7) : 0.0f;
           for (uint32_t dim = 0; dim < d; ++dim)
-            require(out[offset + dim] == 0xa5a5, "attention merge wrote an inactive row");
-          continue;
+            p[index * d + dim] = float(int((split * 71 + dim * 37 + row * 13) % 257) - 128) * 0.125f;
         }
-        double maximum = -INFINITY;
-        for (uint32_t split = 0; split < splits; ++split)
-          maximum = std::max(maximum, double(t[shape.partialRow(head, splits, split, row) * 2]));
-        for (uint32_t dim = 0; dim < d; ++dim) {
-          double numerator = 0, denominator = 0;
-          for (uint32_t split = 0; split < splits; ++split) {
-            const uint64_t index = shape.partialRow(head, splits, split, row);
-            const double weight = std::exp(double(t[index * 2]) - maximum);
-            numerator += weight * p[index * d + dim];
-            denominator += weight * t[index * 2 + 1];
+    // The merge of the partials into a poisoned output of a tile's rows, gated
+    // by gates of +inf; a sparse reduce without lists binds another buffer of
+    // the dispatch for their counts, of which it reads nothing.
+    id<MTLBuffer> layout = makeBuffer(device, sizeof(SplashLaneRows));
+    *static_cast<SplashLaneRows *>(layout.contents) = {0, activeRows};
+    id<MTLBuffer> packed = identityGates(device, shape, kRows);
+    const auto reduce = [&](const SplashAttentionParams &params) {
+      id<MTLBuffer> output = makeBuffer(device, uint64_t{kRows} * shape.queryHeads() * d * 2);
+      std::memset(output.contents, 0xa5, output.length);
+      id<MTLCommandBuffer> command = [queue commandBuffer];
+      id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+      [encoder setComputePipelineState:makePipeline(device, library, shape.reduce())];
+      [encoder setBuffer:partials offset:0 atIndex:0];
+      [encoder setBuffer:stats offset:0 atIndex:1];
+      [encoder setBuffer:packed offset:0 atIndex:2];
+      for (NSUInteger index = 3; index < 6; ++index)
+        [encoder setBuffer:output offset:0 atIndex:index];
+      [encoder setBuffer:layout offset:0 atIndex:6];
+      NSUInteger paramsIndex = 7;
+      if (shape.sparse())
+        [encoder setBuffer:partials offset:0 atIndex:paramsIndex++];
+      [encoder setBytes:&params length:sizeof(params) atIndex:paramsIndex];
+      [encoder dispatchThreadgroups:MTLSizeMake(shape.kvHeads, m, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [encoder endEncoding];
+      finish(command);
+      return output;
+    };
+    // The fp64 merge of each active row, and the poison kept in the inactive
+    // rows: fused row `row` of KV head `head` is query head head x group +
+    // row % group of output row row / group.
+    const auto check = [&](id<MTLBuffer> output) {
+      const auto *out = static_cast<const BFloat16Bits *>(output.contents);
+      for (uint32_t head = 0; head < shape.kvHeads; ++head)
+        for (uint32_t row = 0; row < m; ++row) {
+          const uint64_t offset = (uint64_t{row / shape.queryHeadsPerKvHead} * shape.queryHeads() +
+                                   head * shape.queryHeadsPerKvHead + row % shape.queryHeadsPerKvHead) *
+                                  d;
+          const bool active = row / shape.queryHeadsPerKvHead < activeRows;
+          if (!active) {
+            for (uint32_t dim = 0; dim < d; ++dim)
+              require(out[offset + dim] == 0xa5a5, "attention merge wrote an inactive row");
+            continue;
           }
-          const double expected = numerator / denominator;
-          const double actual = bfloat16ToFloat(out[offset + dim]);
-          // Final bf16 rounding plus fp32 reduction; cancellation uses an
-          // absolute floor so an exact zero reference remains a useful check.
-          require(std::isfinite(actual) &&
-                      std::abs(actual - expected) <= std::abs(expected) * 0.004 + 0.000002,
-                  "attention merge differs from fp64 reference");
+          double maximum = -INFINITY;
+          for (uint32_t split = 0; split < splits; ++split)
+            maximum = std::max(maximum, double(t[shape.partialRow(head, splits, split, row) * 2]));
+          for (uint32_t dim = 0; dim < d; ++dim) {
+            double numerator = 0, denominator = 0;
+            for (uint32_t split = 0; split < splits; ++split) {
+              const uint64_t index = shape.partialRow(head, splits, split, row);
+              const double weight = std::exp(double(t[index * 2]) - maximum);
+              numerator += weight * p[index * d + dim];
+              denominator += weight * t[index * 2 + 1];
+            }
+            const double expected = numerator / denominator;
+            const double actual = bfloat16ToFloat(out[offset + dim]);
+            // Final bf16 rounding plus fp32 reduction; cancellation uses an
+            // absolute floor so an exact zero reference remains a useful check.
+            require(std::isfinite(actual) &&
+                        std::abs(actual - expected) <= std::abs(expected) * 0.004 + 0.000002,
+                    "attention merge differs from fp64 reference");
+          }
         }
-      }
-  };
-  // A history every split takes a share of: a page each of the page loop's,
-  // and of a sparse reduce without lists the least blocks a split takes.
-  const uint32_t splitTokens = shape.sparse() ? SPLASH_SPARSE_SPLIT_BLOCKS * SPLASH_ATTENTION_BLOCK_TOKENS : 32;
-  const uint32_t committed = splits * splitTokens - activeRows;
-  const uint32_t pages = splits * splitTokens / 32;
-  SplashAttentionParams params{.sequences = 1, .first_sequence = 0, .rows = activeRows, .tiles = 1, .trees = 0,
-                               .last_rows = 0, .kv = {1, 0}, .sequence = {}};
-  params.sequence[0] = {.committed_tokens = committed,
-                        .row_bound = activeRows,
-                        .layout_row = 0,
-                        .stage_row = 0,
-                        .chunk_stride = kStride,
-                        .page_table_entries = pages,
-                        .split_count = splits,
-                        .first_tile = 0,
-                        .first_slot = 0,
-                        .block_stride = 0,
-                        .block_list = 0};
-  check(reduce(params));
+    };
+    // A history every split takes a share of: a page each of the page loop's,
+    // and of a sparse reduce without lists the least blocks a split takes.
+    const uint32_t splitTokens = shape.sparse() ? SPLASH_SPARSE_SPLIT_BLOCKS * SPLASH_ATTENTION_BLOCK_TOKENS : 32;
+    const uint32_t committed = splits * splitTokens - activeRows;
+    const uint32_t pages = splits * splitTokens / 32;
+    SplashAttentionParams params{.sequences = 1, .first_sequence = 0, .rows = activeRows, .tiles = 1, .trees = 0,
+                                 .last_rows = 0, .kv = {1, 0}, .sequence = {}};
+    params.sequence[0] = {.committed_tokens = committed,
+                          .row_bound = activeRows,
+                          .layout_row = 0,
+                          .stage_row = 0,
+                          .chunk_stride = kStride,
+                          .page_table_entries = pages,
+                          .split_count = splits,
+                          .first_tile = 0,
+                          .first_slot = 0,
+                          .block_stride = 0,
+                          .block_list = 0};
+    check(reduce(params));
+  }
 }
 
 void run(const char *libraryPath) {
@@ -1209,7 +1217,9 @@ void run(const char *libraryPath) {
   id<MTLCommandQueue> queue = [device newCommandQueue];
   // Apple7/8 run the register tile; the sparse MPP tile never runs there.
   const bool registerDevice = ![device supportsFamily:MTLGPUFamilyApple9];
-  for (const Shape shape : kShapes) {
+  // Drain each case's completed command buffers and their KV references
+  // before allocating the next history. Keep pipelines for one shape.
+  for (const Shape shape : kShapes) @autoreleasepool {
     // Both tiles and the INT8-query entries share their geometry's reduce,
     // which runs no tensor ops.
     if (!shape.registerTile && !shape.int8Queries)

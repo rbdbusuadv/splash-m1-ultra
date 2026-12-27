@@ -340,20 +340,20 @@ void testALaneFreeToRunKeepsNoRetryTime() {
     return 0u;
   };
   // The Normal prompt's first unit runs and leaves the wall; its second meets it and takes a retry time.
-  submit(3, 512 + 12 * 2048, 8, RequestPriority::Normal);
+  submit(3, 512 + 12 * model::ExecutionLimits::prefillTokenBudget, 8, RequestPriority::Normal);
   for (uint32_t step = 0; step < 10 && !spill.engine.commandInFlight(); ++step)
     static_cast<void>(spill.engine.tick(spill.now++));
   spill.storage.budgetPages = fullPages();
   for (uint32_t step = 0; step < 10 && (spill.engine.tick(spill.now) || spill.engine.commandInFlight()); ++step)
     spill.now += 1.0;
   const double retry = spill.now + kResourceRetryBackoffMilliseconds;
-  require(processed(3) == 2048 && spill.engine.nextWakeupMilliseconds() == retry,
+  require(processed(3) == model::ExecutionLimits::prefillTokenBudget && spill.engine.nextWakeupMilliseconds() == retry,
           "the Normal prompt's second unit took no retry time at the wall");
   // Room again for the Foreground decoder and prompt; past the Normal lane's retry, the wall stands again once a
   // unit of the prompt is in flight and no Full page is free.
   spill.storage.budgetPages = 8192;
   submit(1, 7 * KvCache::pageTokens + 25, 4'000, RequestPriority::Foreground);
-  submit(2, 512 + 40 * 2048, 8, RequestPriority::Foreground);
+  submit(2, 512 + 40 * model::ExecutionLimits::prefillTokenBudget, 8, RequestPriority::Foreground);
   uint64_t units = spill.engine.snapshot().scheduler.prefillBatches;
   bool walled = false;
   uint32_t idleTicks = 0, past = 0;
@@ -372,7 +372,7 @@ void testALaneFreeToRunKeepsNoRetryTime() {
     past += nothing && wakeup && *wakeup <= spill.now;
     spill.now += 1.0;
   }
-  require(walled && idleTicks > 50 && processed(3) == 2048,
+  require(walled && idleTicks > 50 && processed(3) == model::ExecutionLimits::prefillTokenBudget,
           "the Foreground lanes did not meet the wall, or the Normal lane ran");
   require(!past, "after " + std::to_string(past) + " ticks that did nothing the engine asked to be woken at a time "
                  "already past");
@@ -520,6 +520,20 @@ struct FlashNextGoverned {
     spill.runUntil([&] { return std::ranges::count(spill.events.startIds, id) != 0; }, "the start did not start");
     spill.host.leaveRoom(std::nullopt);
     require(kvMode(spill, id) == KvMode::Spill, "the start was not placed Spill");
+  }
+  // A 4,096-row command creates 128 pages, but the fake tier still completes
+  // only 32 write-throughs per tick. Establish landed copies explicitly for
+  // tests of the release decision, without advancing the lane or raising the
+  // tier's limits. Each nonempty batch must make progress through the prefix.
+  void landCopies(uint64_t id) {
+    require(!spill.engine.commandInFlight(), "cannot land the prefix during a command");
+    const size_t pages = spill.cache.pageTable(id).pages.size();
+    for (size_t batch = 0; batch <= pages; ++batch) {
+      spill.tier.complete();
+      static_cast<void>(spill.cache.pollTransfers());
+      if (!spill.cache.writeThrough()) break;
+    }
+    require(!spill.cache.owesCopies(id) && !spill.tier.inFlight(), "the prefix copies did not land");
   }
   // The memory wall: the engine holds what it does now and no more (GovernedHost::leaveRoom).
   void wall() { spill.host.leaveRoom(0); }
@@ -1824,10 +1838,11 @@ void testWriteBudgetRefusalSaysWhenToRetry() {
 // A Spill prompt whose history holds Index pages runs as prefill groups; a Resident one as chunks.
 void testPrefillGroupsFollowIndexPages() {
   for (const bool spills : {false, true}) {
-    Spilling spill(256, spills, 100'000, 0, {4}, test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget));
+    Spilling spill(512, spills, 100'000, 0, {4}, test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget),
+                   {}, false, {.count = 512});
     spill.model.time(test::heavyHistoryTarget());
-    // 128 pages and a token: three chunks, or fewer commands with groups.
-    spill.engine.submit(Spilling::prompt(1, 1, 128, 1));
+    // 256 pages and a token: three chunks, or fewer commands with groups.
+    spill.engine.submit(Spilling::prompt(1, 1, 256, 1));
     spill.runUntilIdle();
     require(spill.events.completedCount == 1 &&
                 (spills ? spill.model.prefillChunks.at(1) < 3u : spill.model.prefillChunks.at(1) == 3u),
@@ -1841,7 +1856,8 @@ void testPrefillGroupsFollowIndexPages() {
 // nothing, and the blocks its first chunk computes take the Spill request's Index pages
 // (KvCache::insert).
 void testALaneThatTakesSpilledBlocksAsItPrefillsRunsPrefillGroups() {
-  Spilling spill(1024, true, 100'000, 0, {4}, test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget));
+  Spilling spill(1024, true, 100'000, 0, {4}, test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget),
+                 {}, false, {.count = 512});
   spill.model.time(test::heavyHistoryTarget());
   // Eight pages, four more of its own and a token: its pages but its dense
   // and window pages spill.
@@ -1852,11 +1868,11 @@ void testALaneThatTakesSpilledBlocksAsItPrefillsRunsPrefillGroups() {
   spill.engine.submit(std::move(spilling));
   spill.runUntil([&] { return spill.cache.spillSnapshot().spilledPages == 10 && !spill.engine.commandInFlight(); },
                  "the Spill request's pages did not spill");
-  // Its eight pages, then 120 pages and a token: three chunks, the first of
+  // Its eight pages, then 248 pages and a token: three chunks, the first of
   // which takes the seven spilled pages among them. It starts Resident while
   // the SSD cache takes no writes.
   prompt.resize(8 * KvCache::pageTokens);
-  prompt.resize(prompt.size() + 120 * KvCache::pageTokens + 1, 2);
+  prompt.resize(prompt.size() + 248 * KvCache::pageTokens + 1, 2);
   EngineRequest continuing = request(2, std::move(prompt));
   continuing.maxNewTokens = 1;
   spill.tier.writableFile = false;
@@ -1883,10 +1899,10 @@ void testSpilledFullExtentsLeaveOnceNoPromptGrows() {
       return (pool.reclaimableBytes - pool.index.reclaimableBytes) /
              (uint64_t{spill.pool.extentPages()} * spill.pool.bytesPerPage());
     };
-    // 70 pages and a token: prefill commands after the first's pages
+    // 134 pages and a token: prefill commands after the first's pages
     // spilled, then 64 tokens of output.
     spill.host.pause(paused);
-    spill.engine.submit(Spilling::prompt(1, 1, 70, 64));
+    spill.engine.submit(Spilling::prompt(1, 1, 134, 64));
     uint64_t prompting = 0;
     spill.runUntil(
         [&] {
@@ -1895,8 +1911,8 @@ void testSpilledFullExtentsLeaveOnceNoPromptGrows() {
           return false;
         },
         "the request did not decode");
-    // All its pages but the dense history and the window: 68.
-    spill.runUntil([&] { return spill.cache.spillSnapshot().spilledPages >= 68; },
+    // All its pages but the dense history and the window: 132.
+    spill.runUntil([&] { return spill.cache.spillSnapshot().spilledPages >= 132; },
                    "the prompt's pages did not spill");
     require(spill.model.prefillChunks.at(1) >= 2 && prompting <= 1 && emptyFullExtents() == (paused ? 1u : 0u),
             paused ? "the Full extents spills emptied did not keep the runway while the host held growth back"
@@ -1911,11 +1927,11 @@ void testSpilledFullExtentsLeaveOnceNoPromptGrows() {
 void testSpillMovesThroughTheHostPause() {
   Spilling spill(Spilling::Governed{}, 1024);
   // The governor's host refuses growth unless a request in service needs
-  // it, then the engine's limit: 90 Full pages.
-  spill.limit(90 * 100);
+  // it, then the engine's limit: 154 Full pages.
+  spill.limit(154 * 100);
   spill.host.pause(true);
-  // As Full pages, the prompt's 121 outgrow the limit.
-  spill.engine.submit(Spilling::prompt(1, 1, 120, 8));
+  // As Full pages, the prompt's 185 outgrow the limit.
+  spill.engine.submit(Spilling::prompt(1, 1, 184, 8));
   spill.runUntilIdle();
   require(spill.events.failedCount == 0 && spill.events.completedCount == 1 &&
               spill.events.usage.at(1).second == 8,
@@ -2532,7 +2548,8 @@ void testAWaitingFloorKeepsTheMemoryOnItsWayBack() {
     // holds the Spill lane's commitment but not the prompt's, which stays
     // Resident.
     Spilling spill(Spilling::Governed{}, 128, true, Spilling::Extent{16},
-                   test::commandShape(model::ExecutionLimits::prefillTokenBudget, passes, passes > 1));
+                   test::commandShape(model::ExecutionLimits::prefillTokenBudget, passes, passes > 1),
+                   {.count = 512});
     spill.model.deniedReservations = std::numeric_limits<uint32_t>::max();
     spill.model.stateTier = std::make_shared<OffloadControl>();
     spill.model.stateTier->ready = true;
@@ -2549,7 +2566,7 @@ void testAWaitingFloorKeepsTheMemoryOnItsWayBack() {
     spill.tier.writableFile = false;
     spill.engine.submit(Spilling::prompt(1, 1, 48, 1));
     spill.runUntilIdle();
-    spill.engine.submit(Spilling::prompt(3, 3, 120, 4096));
+    spill.engine.submit(Spilling::prompt(3, 3, 184, 4096));
     spill.runUntil([&] { return spill.model.prefillChunks[3] != 0; }, "the prompt did not run");
     spill.tier.writableFile = true;
     // The Spill lane's first decode command reads; from its second on,
@@ -2921,7 +2938,7 @@ void testAWaitThatNeverLandsHoldsLanesUpToItsLimit() {
   spill.runUntilIdle();
   spill.engine.submit(prompt(4, 4, 24, 100'000));
   spill.runUntil([&] { return spill.events.outputs.contains(4); }, "the decoding lane did not start");
-  spill.engine.submit(prompt(3, 3, 120, 4096));
+  spill.engine.submit(prompt(3, 3, 184, 4096));
   spill.runUntil([&] { return spill.model.prefillChunks[3] != 0; }, "the prompt did not run");
   spill.tier.writableFile = true;
   // From the Spill lane's second decode command on, its floor, six extents'
@@ -3133,6 +3150,7 @@ void testASpillLaneAtTheWallReleasesOnlyWhatItLacks() {
   lanes.startSpill(Spilling::prompt(1, 1, 2'046, 8));
   spill.runUntil([&] { return spill.cache.pageTable(1).pages.size() >= 1'024 && !spill.engine.commandInFlight(); },
                  "the prompt did not reach its 1,024th page");
+  lanes.landCopies(1);
   lanes.wall();
   uint32_t released = 0;
   bool waited = false;
@@ -3151,12 +3169,11 @@ void testASpillLaneAtTheWallReleasesOnlyWhatItLacks() {
   require(spill.events.failures.empty() && spill.events.usage.at(1).second == 8, "the lane did not complete");
 }
 
-// A Spill lane prefilling at the memory wall in commands of 8,192 rows, a checkpoint inside each, releases its own
-// landed pages for the KV past the checkpoint, as its next command would: wherever the wall falls, from its 1,024th or
-// 1,280th page with up to two extents of room left, no command is cut there and the lane decodes the output of a run
-// with room to spare. On Qwen3.8-Flash-Next each cut cost a pass more of the routed experts, which stream: 14 cuts in
-// a 237K prompt, its first token 8% later.
-void testASpillLaneAtTheWallCutsNoCommand() {
+// A Spill lane at the memory wall releases its own landed pages for the KV past a checkpoint as its next
+// command would. At either command boundary with zero to two extents of room, no command is cut and the
+// output matches a run with room to spare. On Qwen3.8-Flash-Next each cut cost another pass of the streamed
+// experts. Fourteen cuts in a 237K prompt delayed the first token by 8%.
+void checkSpillCommands(uint32_t rows, uint32_t promptPages, uint32_t firstWall, bool landCopies) {
   constexpr uint64_t extentBytes = uint64_t{256} * FlashNextLanes::kPages.fullBytes;
   struct Run final {
     std::vector<uint32_t> output;
@@ -3164,21 +3181,26 @@ void testASpillLaneAtTheWallCutsNoCommand() {
     uint64_t cuts = 0, released = 0;
   };
   // The wall from `wallPage` on with `room` left, until the prompt is prefilled.
-  const auto run = [](uint32_t wallPage, std::optional<uint64_t> room) {
-    FlashNextGoverned lanes(test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget, 6, true));
+  const auto run = [=](uint32_t wallPage, std::optional<uint64_t> room) {
+    FlashNextGoverned lanes(test::commandShape(rows, 6, true));
     Spilling &spill = lanes.spill;
-    lanes.startSpill(Spilling::prompt(1, 1, 2'046, 8));
+    lanes.startSpill(Spilling::prompt(1, 1, promptPages, 8));
     const auto prefilled = [&](uint32_t pages) {
       return spill.events.usage.contains(1) || !spill.events.failures.empty() ||
              (spill.cache.pageTable(1).pages.size() >= pages && !spill.engine.commandInFlight());
     };
     spill.runUntil([&] { return prefilled(wallPage); }, "the prompt did not reach the wall's page");
+    require(spill.cache.pageTable(1).pages.size() == wallPage, "the command overshot the wall");
     Run result;
     if (room) {
+      if (landCopies) lanes.landCopies(1);
       spill.host.leaveRoom(*room);
       const uint64_t cuts = spill.engine.snapshot().captureCuts;
       const uint64_t released = spill.cache.spillSnapshot().releasedPages;
-      spill.runUntil([&] { return prefilled(2'046); }, "the prompt did not prefill at the wall");
+      spill.runUntil([&] {
+        if (landCopies && !spill.engine.commandInFlight() && !prefilled(promptPages)) lanes.landCopies(1);
+        return prefilled(promptPages);
+      }, "the prompt did not prefill at the wall");
       result.cuts = spill.engine.snapshot().captureCuts - cuts;
       result.released = spill.cache.spillSnapshot().releasedPages - released;
       spill.host.leaveRoom(std::nullopt);
@@ -3188,9 +3210,10 @@ void testASpillLaneAtTheWallCutsNoCommand() {
     result.failures = spill.events.failures;
     return result;
   };
-  const Run roomy = run(1'024, std::nullopt);
+  const Run roomy = run(firstWall, std::nullopt);
+  require(roomy.failures.empty() && !roomy.output.empty(), "the control did not produce an answer");
   std::string failures;
-  for (const uint32_t wallPage : {1'024u, 1'280u})
+  for (const uint32_t wallPage : {firstWall, firstWall + rows / KvCache::pageTokens})
     for (uint64_t quarters = 0; quarters <= 8; ++quarters) {
       const Run walled = run(wallPage, quarters * extentBytes / 4);
       if (!walled.failures.empty() || walled.output != roomy.output || !walled.released || walled.cuts)
@@ -3203,7 +3226,18 @@ void testASpillLaneAtTheWallCutsNoCommand() {
           "a lane at the wall failed, released nothing, decoded another output or cut a command" + failures);
 }
 
-// A lane prefilling in commands of 6,144 rows meets the wall where its extent holds the next command's rows up to the
+void testASpillLaneAtTheWallCutsNoCommand() {
+  // Keep one checkpoint inside each command at pages 1,024 and 1,280.
+  // A 512-page command would overshoot the second wall.
+  checkSpillCommands(8'192, 2'046, 1'024, false);
+  // Also exercise four full chunks (three interior checkpoints). These
+  // need two Full extents plus staging and a retained prefix extent.
+  // Use whole command boundaries at 1,536 and 2,048 pages and land
+  // the fake tier's backlog between commands so those pages can release.
+  checkSpillCommands(4 * model::ExecutionLimits::prefillTokenBudget, 3'070, 1'536, true);
+}
+
+// A lane prefilling in groups of three chunks meets the wall where its extent holds the next command's rows up to the
 // checkpoint and no more, while it holds no Index page: the KV past the checkpoint makes the lane's first release, the
 // command is planned again to stage the lane's history (Engine::prepare), and it runs whole, the lane decoding the
 // output of a run with room to spare. Every command reads spilled K/V through memory reserved for it (TestExecutor).
@@ -3533,6 +3567,7 @@ void testAStartReleasesALaneOfItsPriority() {
   lanes.startSpill(Spilling::prompt(1, 1, 2'046, 16));
   lanes.decode(1, 4);
   require(!spill.cache.holdsIndexPages(1), "the decoding lane held Index pages before the wall");
+  lanes.landCopies(1);
   lanes.wall();
   spill.engine.submit(Spilling::prompt(2, 2, 64, 4));
   spill.runUntil([&] { return std::ranges::count(spill.events.startIds, 2) != 0; }, "the start did not start");
@@ -4148,6 +4183,7 @@ void testAReleaseOfASharedPrefixFundsEveryLanesReads() {
   lanes.startSpill(Spilling::prompt(1, 1, 2'046, 400));
   lanes.decode(1, 4);
   require(!spill.cache.holdsIndexPages(1), "the decoding lane held Index pages before any release");
+  lanes.landCopies(1);
   spill.host.leaveRoom(50'000'000);
   spill.engine.submit(Spilling::prompt(2, 1, 3'046, 8));
   spill.runUntil([&] { return spill.cache.holdsIndexPages(1) && !spill.engine.commandInFlight(); },
@@ -4474,7 +4510,8 @@ void testARestoreOfTwoFormsKeepsTheFreePagesItTakes() {
 // A Spill prompt preempted past its first checkpoint resumes from its durable prefix, never from 0,
 // though its copies land a tick late.
 void testPreemptedSpillPrefillResumesFromItsDurablePrefix() {
-  Spilling spill(Spilling::Governed{}, 1024, true, Spilling::Extent{4}, test::commandShape(KvCache::pageTokens));
+  Spilling spill(Spilling::Governed{}, 1024, true, Spilling::Extent{4}, test::commandShape(KvCache::pageTokens),
+                 {.count = 512});
   spill.model.memory = &spill.host.memory;
   spill.model.admission = spill.host.governor.allocationAdmission();
   // Each lane's state takes buffers of its own from the governor.
@@ -4493,7 +4530,8 @@ void testPreemptedSpillPrefillResumesFromItsDurablePrefix() {
       tick();
     require(done(), message);
   };
-  EngineRequest background = Spilling::prompt(1, 1, 200, 4);
+  // Allow a full chunk past the 4,096-token checkpoint.
+  EngineRequest background = Spilling::prompt(1, 1, 256, 4);
   background.priority = RequestPriority::Background;
   spill.engine.submit(std::move(background));
   runUntil([&] { return spill.model.prefillChunks[1] == 130 && !spill.engine.commandInFlight(); },

@@ -130,8 +130,9 @@ splash::model::ImagePlan fileImage(const std::filesystem::path &path, std::strin
 
 void testStartupCapabilities() {
     using splash::model::ExecutionLimits;
+    // The target can prefill two full draft windows in one chunk.
     require(ExecutionLimits::maximumBatchWidth == 8 &&
-                ExecutionLimits::prefillTokenBudget == 2048 &&
+                ExecutionLimits::prefillTokenBudget == 4096 &&
                 ExecutionLimits::draftQueryRows == 8 &&
                 ExecutionLimits::draftProposalTokens == 7 &&
                 ExecutionLimits::targetVerifyRows == 16 && splash::ops::kNarrowLaneRows == 8 &&

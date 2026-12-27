@@ -280,12 +280,12 @@ void testCancellationInFlightAtBoundaryPublishesNoState() {
   Events events;
   engine::Engine engine(test::engineConfig(), resources, executor, events);
   guardReleases(storage, engine);
-  std::vector<uint32_t> prompt(4097, 11);
+  std::vector<uint32_t> prompt(8192, 11);
 
   engine.submit(request(4, prompt));
   require(engine.tick(1) && engine.tick(2),
           "long request did not complete its first prefill command");
-  require(resources.snapshot().pool.pagesPrefix == 64 &&
+  require(resources.snapshot().pool.pagesPrefix == 128 &&
               executor.reservationAttempts == 0,
           "first prefill command changed the state cache");
   require(engine.tick(3) && engine.commandInFlight(),
@@ -303,7 +303,7 @@ void testCancellationInFlightAtBoundaryPublishesNoState() {
               snapshot.replayStatePublicationFailures == 0 &&
               snapshot.cancelled == 1,
           "cancelled command published or counted its boundary");
-  require(snapshot.resources.pool.pagesPrefix == 64 &&
+  require(snapshot.resources.pool.pagesPrefix == 128 &&
               snapshot.resources.pool.pagesActive == 0 &&
               snapshot.resources.activeRequests == 0 &&
               executor.requests.empty(),
@@ -494,13 +494,13 @@ void testKvGrowthDenialKeepsEveryLaneReplayState() {
           "KV growth denial cost a lane its replay state");
 }
 
-// The shared prefix of 2112 tokens, then 161 of a conversation's own from
-// `first` on: a branch off a cached conversation plans its junction at 2112
-// and its replay point at 2272, both inside its command [2048, 2273).
+// The shared prefix of 4160 tokens, then 161 of a conversation's own from
+// `first` on: a branch off a cached conversation plans its junction at 4160
+// and its replay point at 4320, both inside its command [4096, 4321).
 std::vector<uint32_t> branchingConversation(uint32_t first) {
-  std::vector<uint32_t> prompt(2112 + 161);
-  std::iota(prompt.begin(), prompt.begin() + 2112, 100'000);
-  std::iota(prompt.begin() + 2112, prompt.end(), first);
+  std::vector<uint32_t> prompt(4160 + 161);
+  std::iota(prompt.begin(), prompt.begin() + 4160, 100'000);
+  std::iota(prompt.begin() + 4160, prompt.end(), first);
   return prompt;
 }
 
@@ -514,26 +514,26 @@ void testBoundaryStatesAreCapturedInsideCommands() {
   Events events;
   engine::Engine engine(test::engineConfig(), resources, executor, events);
   guardReleases(storage, engine);
-  std::vector<uint32_t> prompt(8001);
+  std::vector<uint32_t> prompt(14081);
   std::iota(prompt.begin(), prompt.end(), 1);
   // Its replay point at 1056 is where the long prompt resumes.
   engine.submit(request(1, std::vector<uint32_t>(prompt.begin(), prompt.begin() + 1057)));
   runUntilIdle(engine);
   require(capturedStates(executor, 1) == std::vector<std::pair<uint32_t, uint64_t>>{{1056, 1057}},
           "a prompt's one command did not capture its replay point");
-  // Its commands end at 3104, 5152, 7200 and 8001.
+  // Its commands end at 5152, 9248, 13344 and 14081.
   engine.submit(request(2, prompt));
   runUntilIdle(engine);
   require(events.starts.back() == 1056 && executor.prefillChunks.at(2) == 4 &&
               capturedStates(executor, 2) ==
-                  std::vector<std::pair<uint32_t, uint64_t>>{{4096, 5152}, {8000, 8001}},
+                  std::vector<std::pair<uint32_t, uint64_t>>{{8192, 9248}, {14080, 14081}},
           "a checkpoint or a replay point inside a command was not captured there");
   auto counters = engine.snapshot();
   require(counters.checkpointPublications == 1 && counters.replayStatePublications == 2 &&
               counters.stateCaptures == 3 && counters.captureCuts == 0 &&
-              resources.lookup(std::vector<uint32_t>(prompt.begin(), prompt.begin() + 4097), {})
-                      .resumeBoundary() == 4096 &&
-              resources.lookup(prompt, {}).resumeBoundary() == 8000,
+              resources.lookup(std::vector<uint32_t>(prompt.begin(), prompt.begin() + 8193), {})
+                      .resumeBoundary() == 8192 &&
+              resources.lookup(prompt, {}).resumeBoundary() == 14080,
           "the captured states were not published");
 
   engine.submit(request(3, branchingConversation(10'000)));
@@ -542,7 +542,7 @@ void testBoundaryStatesAreCapturedInsideCommands() {
   runUntilIdle(engine);
   require(executor.prefillChunks.at(4) == 2 &&
               capturedStates(executor, 4) ==
-                  std::vector<std::pair<uint32_t, uint64_t>>{{2112, 2273}, {2272, 2273}},
+                  std::vector<std::pair<uint32_t, uint64_t>>{{4160, 4321}, {4320, 4321}},
           "a junction and a replay point in one command were not both captured");
   counters = engine.snapshot();
   require(counters.junctionMaterializations == 1 && counters.replayStatePublications == 4 &&
@@ -550,7 +550,7 @@ void testBoundaryStatesAreCapturedInsideCommands() {
           "the branch's states were not published");
   engine.submit(request(5, branchingConversation(30'000)));
   runUntilIdle(engine);
-  require(events.starts.back() == 2112, "a third branch did not resume from the junction");
+  require(events.starts.back() == 4160, "a third branch did not resume from the junction");
 }
 
 // Refused buffers for a boundary inside a command end the command there, after the earlier states are captured.
@@ -566,14 +566,14 @@ void testRefusedBuffersEndTheCommandAtTheirBoundary() {
   guardReleases(storage, engine);
   engine.submit(request(1, branchingConversation(10'000)));
   runUntilIdle(engine);
-  executor.denyReservationAt = 2272;
+  executor.denyReservationAt = 4320;
   const std::vector<uint32_t> branch = branchingConversation(20'000);
   engine.submit(request(2, branch));
   runUntilIdle(engine);
   const auto counters = engine.snapshot();
   require(executor.prefillChunks.at(2) == 3 &&
               capturedStates(executor, 2) ==
-                  std::vector<std::pair<uint32_t, uint64_t>>{{2112, 2272}} &&
+                  std::vector<std::pair<uint32_t, uint64_t>>{{4160, 4320}} &&
               counters.captureCuts == 1 && counters.junctionMaterializations == 1,
           "refused buffers did not end the command at their boundary");
   require(executor.diskSnapshots == 1 && counters.diskStatePublications == 1 &&
@@ -585,7 +585,7 @@ void testRefusedBuffersEndTheCommandAtTheirBoundary() {
   executor.restoreControl->ready = true;
   engine.submit(request(3, next));
   runUntilIdle(engine);
-  require(events.starts.back() == 2272 && executor.diskReads == 1,
+  require(events.starts.back() == 4320 && executor.diskReads == 1,
           "the next turn did not resume from the state on disk");
 }
 
@@ -628,7 +628,7 @@ void testPassedCheckpointLeavesTheJunctionItsOwnClass() {
   executor.stateTier->ready = true;
   Events events;
   GovernedHost host;
-  engine::Engine engine(host.connect({.prefillCheckpointTokens = 3072}), resources, executor, events);
+  engine::Engine engine(host.connect({.prefillCheckpointTokens = 6144}), resources, executor, events);
   guardReleases(storage, engine);
   bool memoryFull = false;
   executor.reservationRoom = [&] {
@@ -638,13 +638,13 @@ void testPassedCheckpointLeavesTheJunctionItsOwnClass() {
     }
     return !memoryFull;
   };
-  // Another conversation leaves the prompt at 3584 for a replay point of its
-  // own at 3680, so the request plans a junction there, past its checkpoint
-  // at 3072: both lie in its command [2048, 4096).
-  std::vector<uint32_t> prompt(6001);
+  // Another conversation leaves the prompt at 7168 for a replay point of its
+  // own at 7360, so the request plans a junction there, past its checkpoint
+  // at 6144: both lie in its command [4096, 8192).
+  std::vector<uint32_t> prompt(12001);
   std::iota(prompt.begin(), prompt.end(), 1);
-  std::vector<uint32_t> other(prompt.begin(), prompt.begin() + 3584);
-  other.resize(3685, 0);
+  std::vector<uint32_t> other(prompt.begin(), prompt.begin() + 7168);
+  other.resize(7365, 0);
   engine.submit(request(1, other));
   runUntilIdle(engine);
   engine.submit(request(3, std::vector<uint32_t>(200, 7)));
@@ -662,7 +662,7 @@ void testPassedCheckpointLeavesTheJunctionItsOwnClass() {
             },
             "the request did not run its second command");
   const auto counters = engine.snapshot();
-  require(capturedStates(executor, 2) == std::vector<std::pair<uint32_t, uint64_t>>{{3584, 4096}} &&
+  require(capturedStates(executor, 2) == std::vector<std::pair<uint32_t, uint64_t>>{{7168, 8192}} &&
               counters.captureCuts == 0 && counters.junctionMaterializations == 1 &&
               counters.recycledStatePublications == 1 && counters.checkpointPublications == 0 &&
               executor.diskSnapshots == 0,
@@ -671,7 +671,7 @@ void testPassedCheckpointLeavesTheJunctionItsOwnClass() {
   memoryFull = false;
   tickUntil(engine, now, [&] { return idle(engine); }, "the request did not finish");
   require(events.completedCount == 3 && events.failedCount == 0 &&
-              resources.probe(prompt, {}).cachedTokens() == 5984,
+              resources.probe(prompt, {}).cachedTokens() == 12000,
           "the request did not publish its replay point");
 }
 
@@ -685,22 +685,22 @@ void testRefusedKvPastAPassedCheckpointCapturesIt() {
   executor.stateTier = std::make_shared<OffloadControl>();
   executor.stateTier->ready = true;
   Events events;
-  engine::Engine engine(test::engineConfig({.prefillCheckpointTokens = 3072}), resources,
+  engine::Engine engine(test::engineConfig({.prefillCheckpointTokens = 6144}), resources,
                         executor, events);
   guardReleases(storage, engine);
-  // A queued Background sibling shares the prompt up to 3584: the request
-  // plans a junction there for it, past its checkpoint at 3072, both in its
-  // command [2048, 4096). The pages past 3072 come once that command ran.
-  std::vector<uint32_t> prompt(6001);
+  // A queued Background sibling shares the prompt up to 7168: the request
+  // plans a junction there for it, past its checkpoint at 6144, both in its
+  // command [4096, 8192). The pages past 6144 come once that command ran.
+  std::vector<uint32_t> prompt(12001);
   std::iota(prompt.begin(), prompt.end(), 1);
-  std::vector<uint32_t> sibling(prompt.begin(), prompt.begin() + 3584);
-  sibling.resize(3685, 0);
+  std::vector<uint32_t> sibling(prompt.begin(), prompt.begin() + 7168);
+  sibling.resize(7365, 0);
   const auto commands = [&] {
     const auto found = executor.prefillChunks.find(1);
     return found == executor.prefillChunks.end() ? 0U : found->second;
   };
   storage.growthAllowed = [&](uint32_t) {
-    return storage.allocatedPages() < 3072 / KvCache::pageTokens || commands() >= 2;
+    return storage.allocatedPages() < 6144 / KvCache::pageTokens || commands() >= 2;
   };
   engine.submit(request(1, prompt));
   auto background = request(2, sibling);
@@ -710,12 +710,12 @@ void testRefusedKvPastAPassedCheckpointCapturesIt() {
   tickUntil(engine, now, [&] { return commands() == 2 && !engine.commandInFlight(); },
             "the request did not run its second command");
   const auto counters = engine.snapshot();
-  require(capturedStates(executor, 1) == std::vector<std::pair<uint32_t, uint64_t>>{{3072, 3072}} &&
+  require(capturedStates(executor, 1) == std::vector<std::pair<uint32_t, uint64_t>>{{6144, 6144}} &&
               counters.captureCuts == 1 && counters.checkpointPublications == 1 &&
               executor.diskSnapshots == 0,
           "the command did not end at the checkpoint and capture it");
   tickUntil(engine, now, [&] { return idle(engine); }, "the requests did not finish");
-  require(events.starts.back() == 3584 && events.completedCount == 2 &&
+  require(events.starts.back() == 7168 && events.completedCount == 2 &&
               events.failedCount == 0 && engine.snapshot().junctionMaterializations == 1,
           "the sibling did not resume from the junction");
 }
@@ -792,7 +792,7 @@ void testOneCommandCapturesSeveralLanesStates() {
   runUntilIdle(engine);
   require(executor.prefillWidths.back() == 2 &&
               capturedStates(executor, 2) ==
-                  std::vector<std::pair<uint32_t, uint64_t>>{{2112, 2273}, {2272, 2273}} &&
+                  std::vector<std::pair<uint32_t, uint64_t>>{{4160, 4321}, {4320, 4321}} &&
               capturedStates(executor, 3) == std::vector<std::pair<uint32_t, uint64_t>>{{64, 65}},
           "one command did not capture both lanes' states");
   const auto counters = engine.snapshot();
@@ -903,7 +903,7 @@ void testConcurrencyLimitDoesNotEvictCache() {
   require(cached.stateCache.entries == 1,
           "concurrency-limit setup did not retain a cache state");
 
-  engine.submit(request(23, std::vector<uint32_t>(4097, 23)));
+  engine.submit(request(23, std::vector<uint32_t>(6145, 23)));
   require(engine.tick(1) && engine.tick(2),
           "resident request did not start long prefill");
   engine.submit(request(24, {24}));
@@ -2147,7 +2147,7 @@ void testQueuedLongPrefillsLeaveRoomForShortWork() {
   for (uint64_t id = 1; id <= 4; ++id)
     engine.submit(request(id, std::vector<uint32_t>(8193, id)));
   require(engine.tick(1) && engine.tick(2) &&
-              executor.requests.size() == 1 && executor.prefillRows == 2048,
+              executor.requests.size() == 1 && executor.prefillRows == model::ExecutionLimits::prefillTokenBudget,
           "long prefills reserved lanes without executable work");
   engine.submit(request(5, std::vector<uint32_t>(65, 5)));
   require(engine.tick(3) && executor.requests.contains(5) &&
@@ -2825,7 +2825,7 @@ void testUnadmittedRequestsHonorCancellationAndDeadline() {
 void testGrowthKeepsPrefillProgressWhenAnUnstartedPeerCanYield() {
   for (RequestPriority priority : {RequestPriority::Normal,
                                    RequestPriority::Background}) {
-    test::TestKvStorage storage(512, 4096, 4);
+    test::TestKvStorage storage(1024, 4096, 4);
     KvPool pool(storage, 0);
     engine::Cache resources(pool, nullptr, nullptr);
     Executor executor(2);
@@ -2835,18 +2835,18 @@ void testGrowthKeepsPrefillProgressWhenAnUnstartedPeerCanYield() {
     storage.growthAllowed = [&](uint32_t) {
       const auto started = executor.requests.find(48);
       return started == executor.requests.end() ||
-             started->second.position < 2048 ||
+             started->second.position < 4096 ||
              std::count_if(executor.requests.begin(), executor.requests.end(),
                            [](const auto &entry) { return entry.second.resident; }) < 2;
     };
     // Its final command leaves rows of the budget to a peer whose last chunk
     // of 96 rows they spare a command (Scheduler: a lane joins with those).
-    engine.submit(request(48, std::vector<uint32_t>(4000, 48)));
+    engine.submit(request(48, std::vector<uint32_t>(8096, 48)));
     auto peer = request(49, std::vector<uint32_t>(8192 + 96, 49));
     peer.priority = priority;
     engine.submit(std::move(peer));
     require(engine.tick(1) && engine.tick(2) &&
-                executor.requests.at(48).position == 2048 &&
+                executor.requests.at(48).position == 4096 &&
                 !executor.requests.contains(49),
             "unstarted prefill reserved a lane before it had scheduled work");
     require(engine.tick(3) && executor.requests.at(48).resident,
@@ -2862,7 +2862,7 @@ void testGrowthKeepsPrefillProgressWhenAnUnstartedPeerCanYield() {
     }
     runUntilIdle(engine);
     require(events.completedCount == 2 && events.failedCount == 0 &&
-                events.capacityExhaustedCount == 0 && executor.prefillRows == 4000 + 8192 + 96,
+                events.capacityExhaustedCount == 0 && executor.prefillRows == 8096 + 8192 + 96,
             "work-aware admission lost prefill work or failed to complete");
   }
 }
@@ -2879,9 +2879,9 @@ void testGrowthYieldsLowerPriorityResidentOutsideBatch() {
     return std::count_if(executor.requests.begin(), executor.requests.end(),
                          [](const auto &entry) { return entry.second.resident; }) < 2;
   };
-  engine.submit(request(48, std::vector<uint32_t>(4096, 48)));
+  engine.submit(request(48, std::vector<uint32_t>(8192, 48)));
   require(engine.tick(1) && engine.tick(2) &&
-              executor.requests.at(48).position == 2048,
+              executor.requests.at(48).position == 4096,
           "priority fixture did not advance the initial request");
   auto foreground = request(49, std::vector<uint32_t>(8192, 49));
   foreground.priority = RequestPriority::Foreground;
@@ -2946,24 +2946,24 @@ void testMidPrefillSuspensionCountsOnlyProcessedTokensAsReplay() {
     return std::count_if(executor.requests.begin(), executor.requests.end(),
                          [](const auto &entry) { return entry.second.resident; }) < 2;
   };
-  engine.submit(request(48, std::vector<uint32_t>(4096, 48)));
+  engine.submit(request(48, std::vector<uint32_t>(8192, 48)));
   double now = 1;
 
-  suspendPrefillForForegroundPeer(engine, resources, executor, 49, 8192, 2048, now);
+  suspendPrefillForForegroundPeer(engine, resources, executor, 49, 8192, 4096, now);
   runUntilIdle(engine);
 
   require(engine.idle() && events.completedCount == 2 && events.failedCount == 0 &&
               executor.restored == 0 && engine.snapshot().resourceResumptions == 1,
           "mid-prefill replay fixture did not finish both requests");
-  // The 2048 prompt tokens never processed before the suspension are
+  // The 4096 prompt tokens never processed before the suspension are
   // ordinary prefill, not replay.
-  require(engine.snapshot().resourceReplayTokens == 2048,
+  require(engine.snapshot().resourceReplayTokens == 4096,
           "unprocessed prompt suffix was counted as cache replay");
 }
 
 void testRepeatedSuspensionKeepsTheFirstReplayEnd() {
-  // Page ids for the second peer's 16384-token prompt beside request 48.
-  test::TestKvStorage storage(1024, 4096, 4);
+  // Page ids for the second peer's 32768-token prompt beside request 48.
+  test::TestKvStorage storage(2048, 4096, 4);
   KvPool pool(storage, 0);
   engine::Cache resources(pool, nullptr, nullptr);
   Executor executor(2);
@@ -2976,21 +2976,21 @@ void testRepeatedSuspensionKeepsTheFirstReplayEnd() {
     return std::count_if(executor.requests.begin(), executor.requests.end(),
                          [](const auto &entry) { return entry.second.resident; }) < 2;
   };
-  engine.submit(request(48, std::vector<uint32_t>(8192, 48)));
+  engine.submit(request(48, std::vector<uint32_t>(16384, 48)));
   double now = 1;
 
-  suspendPrefillForForegroundPeer(engine, resources, executor, 49, 8192, 4096, now);
+  suspendPrefillForForegroundPeer(engine, resources, executor, 49, 16384, 8192, now);
   // The second suspension lands inside the replay, below the first end. The
   // peer's prompt outgrows the pages request 49 left free.
-  suspendPrefillForForegroundPeer(engine, resources, executor, 50, 16384, 2048, now);
+  suspendPrefillForForegroundPeer(engine, resources, executor, 50, 32768, 4096, now);
   runUntilIdle(engine);
 
   require(engine.idle() && events.completedCount == 3 && events.failedCount == 0 &&
               executor.restored == 0 && engine.snapshot().resourceResumptions == 2,
           "repeated suspension fixture did not finish every request");
-  // First partial replay: 2048 rows. Second replay: the 4096 rows processed
+  // First partial replay: 4096 rows. Second replay: the 8192 rows processed
   // before the first suspension; the rest of the prompt is ordinary prefill.
-  require(engine.snapshot().resourceReplayTokens == 2048 + 4096,
+  require(engine.snapshot().resourceReplayTokens == 4096 + 8192,
           "a second suspension lowered the replay end of the first");
 }
 
@@ -3022,8 +3022,9 @@ void testReplayChunkCrossingTheSuspensionPointCountsOnlyRowsBelowIt() {
     static_cast<void>(engine.tick(now));
   // One uncontended chunk past the short unit, request 48 stops between the
   // replay's chunk boundaries.
-  const uint32_t suspendAt = executor.requests.at(48).position + 2048;
-  require(suspendAt % 2048 != 0, "contended fixture did not cut a short prefill unit");
+  const uint32_t suspendAt = executor.requests.at(48).position + model::ExecutionLimits::prefillTokenBudget;
+  require(suspendAt % model::ExecutionLimits::prefillTokenBudget != 0,
+          "contended fixture did not cut a short prefill unit");
   engine.cancel(47, now);
   executor.decodeFinishes = true;
 
@@ -3073,7 +3074,7 @@ void testPrefillGrowthPreservesAnActiveDecodePeer() {
 // A decoding lane refused a page is left out of a command that still runs; the prompt's lane outside it yields only
 // once its own command is refused.
 void testARefusedDecodeLeavesThePromptOutsideItsCommand() {
-  test::TestKvStorage storage(1024, 4096, 4);
+  test::TestKvStorage storage(2048, 4096, 4);
   KvPool pool(storage, 0);
   engine::Cache resources(pool, nullptr, nullptr);
   Executor executor;
@@ -3526,8 +3527,11 @@ void testResumedProducerPlansJunctionsForSiblings() {
   engine.submit(request(1, prompt));
   double now = 1;
   tickUntil(engine, now,
-            [&] { return !engine.commandInFlight() && executor.prefillRows >= 10'000; },
-            "the producer did not pass its checkpoint at 8192");
+            [&] { return !engine.commandInFlight() && executor.prefillRows >= 16'384; },
+            "the producer did not pass its checkpoint at 12288");
+  // Leave one committed chunk to replay after the last eligible
+  // checkpoint, before the sibling's shared prefix ends at 17,984.
+  require(executor.prefillRows == 16'384, "the producer did not commit a chunk beyond its checkpoint");
   // The host refuses the producer's next pages: it yields its lane.
   host.pause(true);
   storage.growthBlocked = true;
@@ -3544,7 +3548,7 @@ void testResumedProducerPlansJunctionsForSiblings() {
   tickUntil(engine, now, [&] { return engine.snapshot().scheduler.waitingPrefix == 1; },
             "the sibling did not wait for the resumed producer");
   const auto &boundaries = executor.plans.at(1).boundaries;
-  require(executor.resumptions == 1 && executor.restored == 8192 &&
+  require(executor.resumptions == 1 && executor.restored == 12288 &&
               std::any_of(boundaries.begin(), boundaries.end(),
                           [](const DraftBoundaryPlan &boundary) {
                             return boundary.boundary == 17'984;
@@ -3552,7 +3556,7 @@ void testResumedProducerPlansJunctionsForSiblings() {
           "the resumed producer planned no junction at the shared boundary");
   tickUntil(engine, now, [&] { return idle(engine); }, "the requests did not finish");
   require(events.starts.back() == 17'984 &&
-              executor.prefillRows - rows == (prompt.size() - 8192) + (sibling.size() - 17'984) &&
+              executor.prefillRows - rows == (prompt.size() - 12288) + (sibling.size() - 17'984) &&
               events.completedCount == 2 && events.failedCount == 0,
           "the sibling did not resume from the resumed producer's junction");
 }
@@ -4236,8 +4240,8 @@ void testPausedStateAdmissionReusesCachedStates() {
 // A prefill chunk denied growth keeps the extents its attempt allocated and reuses them on its retry instead of
 // allocating them again.
 void testDeniedGrowthAllocatesEachExtentOnce() {
-  constexpr uint32_t cachedExtents = 24;
-  constexpr uint32_t budgetExtents = 32;
+  constexpr uint32_t cachedExtents = 48;
+  constexpr uint32_t budgetExtents = 64;
   test::TestKvStorage storage(4 * 128, 4096, 4);
   KvPool pool(storage, 0);
   engine::Cache cache(pool, nullptr, nullptr);
@@ -4258,12 +4262,12 @@ void testDeniedGrowthAllocatesEachExtentOnce() {
   const KvPoolSnapshot before = pool.snapshot();
   const uint32_t attemptsBefore = storage.allocationAttempts;
   const uint32_t blocksBefore = cache.snapshot().pool.pagesPrefix;
-  // The first chunk's 64 pages need 16 new extents; the budget has room for
-  // 8, and evicting cached prefixes frees the other 32 pages.
-  engine.submit(request(286, std::vector<uint32_t>(16 * 4 * 32 + 1, 286)));
+  // The first chunk's 128 pages need 32 new extents; the budget has room for
+  // 16, and evicting cached prefixes frees the other 64 pages.
+  engine.submit(request(286, std::vector<uint32_t>(model::ExecutionLimits::prefillTokenBudget + 1, 286)));
   static_cast<void>(engine.tick(1));
   const KvPoolSnapshot after = pool.snapshot();
-  require(executor.prefillRows == 2048 && events.failedCount == 0,
+  require(executor.prefillRows == model::ExecutionLimits::prefillTokenBudget && events.failedCount == 0,
           "the chunk was not admitted once evictions made room");
   require(after.extentAllocations - before.extentAllocations ==
                   budgetExtents - cachedExtents &&
@@ -4273,7 +4277,7 @@ void testDeniedGrowthAllocatesEachExtentOnce() {
   // more, and a retry the free pages cover.
   require(storage.allocationAttempts - attemptsBefore ==
                   budgetExtents - cachedExtents + 1 &&
-              blocksBefore - cache.snapshot().pool.pagesPrefix == 32,
+              blocksBefore - cache.snapshot().pool.pagesPrefix == 64,
           "the denial was retried per evicted page or evicted more than it lacked");
 }
 
@@ -6590,17 +6594,20 @@ void testCaptureKvPastABoundaryTakesNothingInUse() {
 // so the command is not cut.
 void testCaptureKvPastTheMarginCutsNoCommand() {
   constexpr uint64_t pageBytes = 423'936;
-  constexpr uint32_t extentPages = 256;
+  // An extent backs four chunks, with a checkpoint every two chunks.
+  constexpr uint32_t checkpoint = 2 * model::ExecutionLimits::prefillTokenBudget;
+  constexpr uint32_t extentPages = 2 * checkpoint / KvCache::pageTokens;
   struct Case final {
     uint32_t length;
     uint64_t cuts;
   };
   std::string failures;
-  // 18,000 tokens end at a replay point whose own buffers the margin refuses while the lane holds a checkpoint.
-  for (const Case &expected : {Case{12'000, 0}, Case{18'000, 1}}) {
+  // 36,000 tokens end at a replay point whose own buffers the margin refuses while the lane holds a checkpoint.
+  for (const Case &expected : {Case{24'000, 0}, Case{36'000, 1}}) {
     test::EngineHarness harness({.pages = 4 * extentPages,
                                  .pageBytes = pageBytes,
                                  .extentPages = extentPages,
+                                 .engine = {.prefillCheckpointTokens = checkpoint},
                                  .memory = test::FakeMemory::Config{},
                                  .timing = &test::kM6FlashNextQ2,
                                  .shape = test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget,

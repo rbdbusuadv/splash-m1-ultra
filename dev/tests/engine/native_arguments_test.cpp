@@ -305,15 +305,17 @@ void testContendedPrefillRows() {
   const ModelDirectory model;
   require(parse(model, {"auto", "auto"}).contendedPrefillRows == 0,
           "a missing --contended-prefill-rows did not leave the family default");
-  for (const uint32_t rows : {64u, 256u})
+  constexpr uint32_t maximum = model::ExecutionLimits::prefillTokenBudget;
+  for (const uint32_t rows : {64u, 256u, 2048u, maximum})
     require(parse(model, {"auto", "auto", "--contended-prefill-rows", std::to_string(rows)})
                     .contendedPrefillRows == rows,
             "--contended-prefill-rows did not reach the arguments as given");
-  rejects([&] {
-    static_cast<void>(parse(model, {"auto", "auto", "--contended-prefill-rows", "32"}));
-  },
-          "--contended-prefill-rows requires a power of two in [64, 2048]",
-          "an out-of-range --contended-prefill-rows did not name the valid range");
+  for (const uint32_t rows : {32u, 2 * maximum})
+    rejects([&] {
+      static_cast<void>(parse(model, {"auto", "auto", "--contended-prefill-rows", std::to_string(rows)}));
+    },
+            "--contended-prefill-rows requires a power of two in [64, " + std::to_string(maximum) + "]",
+            "an out-of-range --contended-prefill-rows did not name the valid range");
 }
 
 // --ple-file-cache is auto unless given, the engine's as the server's: an

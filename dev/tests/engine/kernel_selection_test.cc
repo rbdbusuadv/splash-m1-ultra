@@ -1303,7 +1303,8 @@ std::optional<std::pair<uint32_t, uint32_t>> unwarmed(std::span<const uint32_t> 
 // a chunk's rows pick, the staged norm (a single threshold today, whose sides
 // the chunks of one row and of the most take) and those of GDN, the draft and
 // vision, only the backend's count of pipelines created while serving checks.
-void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vector<std::string> &misses) {
+void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vector<std::string> &misses,
+                  std::map<std::string, size_t> &planningErrors) {
   // Warmup's chunks: each class's and the most rows', which no class's
   // repeats.
   const auto warmed = [&](std::vector<uint32_t> classes) {
@@ -1414,7 +1415,16 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
         kv::Layout layout = family.kvLayout();
         layout.format = format;
         const std::vector<RelativeAttentionVariant> variants = relativeVariants(family);
-        const std::vector<uint32_t> chunks = warmed(plans.prefillRowClasses(std::nullopt, variants, layout));
+        // A rejected layout fails the suite, but should not mask failures
+        // in other families or in the independent decode checks below.
+        std::vector<uint32_t> chunks;
+        try {
+          chunks = warmed(plans.prefillRowClasses(std::nullopt, variants, layout));
+        } catch (const std::exception &error) {
+          ++planningErrors[f + (format == kv::Format::Int8 ? " int8" : " bf16") +
+                           " relative attention warmup: " + error.what()];
+          continue;
+        }
         for (const RelativeAttentionVariant &variant : variants) {
           const uint32_t window = variant.windowTokens;
           std::map<std::pair<uint32_t, uint32_t>, std::pair<std::string, std::string>> kernels;
@@ -1816,17 +1826,21 @@ int main(int argc, char **argv) {
                  "blocks, on "
               << std::size(kDevices) << " devices\n";
     std::vector<std::string> misses;
+    std::map<std::string, size_t> planningErrors;
     for (const auto [family, cores] : kDevices)
       for (const Int8Activations int8 : {Int8Activations::On, Int8Activations::Off})
         warmupCovers(std::to_string(family) + "," + std::to_string(cores) +
                          (int8 == Int8Activations::On ? " int8" : " bf16"),
-                     ExecutionPlans(device(family, cores), int8), misses);
+                     ExecutionPlans(device(family, cores), int8), misses, planningErrors);
+    for (const auto &[reason, count] : planningErrors)
+      std::cerr << reason << " (" << count << " device/activation combinations)\n";
     if (!misses.empty()) {
       for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
       throw std::runtime_error(std::to_string(misses.size()) + " selections pick a plan no warmup chunk selects");
     }
-    std::cout << "PASS kernel selection: warmup's prefill chunks select every plan of " << std::size(kDevices)
-              << " devices, int8 activations on and off\n";
+    if (planningErrors.empty())
+      std::cout << "PASS kernel selection: warmup's prefill chunks select every plan of " << std::size(kDevices)
+                << " devices, int8 activations on and off\n";
     for (const auto [family, cores] : kDevices)
       for (const Int8Activations int8 : {Int8Activations::On, Int8Activations::Off})
         decodeClassesHold(std::to_string(family) + "," + std::to_string(cores) +
@@ -1849,6 +1863,8 @@ int main(int argc, char **argv) {
     std::cout << "PASS kernel selection: a rotated PQ2_0 unit's decode plans of 16 to 128 rows run int8 activations "
                  "on Apple10 and Apple11 alone, within the decode arena's bound, on "
               << std::size(kDevices) << " devices\n";
+    if (!planningErrors.empty())
+      throw std::runtime_error("relative attention prefill planning failed");
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "FAIL kernel selection: " << error.what() << '\n';

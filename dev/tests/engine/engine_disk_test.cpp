@@ -160,15 +160,15 @@ void testCancelledPrefillRecoversFromItsDiskCheckpoint() {
   Events events;
   engine::Engine engine(test::engineConfig(), cache, executor, events);
   guardReleases(storage, engine);
-  const std::vector<uint32_t> donor(2 * kPrefillCheckpointTokens + 1, 61);
+  const std::vector<uint32_t> donor(2 * kPrefillCheckpointTokens + 2049, 61);
   engine.submit(request(600, donor));
   for (uint32_t step = 0; step < 128; ++step) {
     static_cast<void>(engine.tick(step + 1));
-    if (!engine.commandInFlight() && executor.requests.at(600).position == 6144)
+    if (!engine.commandInFlight() && executor.requests.at(600).position == 8192)
       break;
   }
   auto counters = engine.snapshot();
-  require(!engine.commandInFlight() && executor.requests.at(600).position == 6144 &&
+  require(!engine.commandInFlight() && executor.requests.at(600).position == 8192 &&
               counters.checkpointPublications == 1 && counters.diskStatePublications == 1 &&
               counters.resources.stateCache.checkpointEntries == 1 &&
               counters.resources.stateCache.bytes == 0,
@@ -178,7 +178,7 @@ void testCancelledPrefillRecoversFromItsDiskCheckpoint() {
   require(engine.snapshot().cancelled == 1 &&
               cache.snapshot().stateCache.checkpointEntries == 1,
           "cancellation removed the disk checkpoint");
-  std::vector<uint32_t> branch(donor.begin(), donor.begin() + 6145);
+  std::vector<uint32_t> branch(donor.begin(), donor.begin() + 8193);
   branch.back() = 62;
   engine.submit(request(601, branch));
   static_cast<void>(engine.tick(1000));
@@ -187,7 +187,7 @@ void testCancelledPrefillRecoversFromItsDiskCheckpoint() {
   runUntilIdle(engine);
   counters = engine.snapshot();
   require(events.starts.back() == 4096 &&
-              executor.restored == 4096 && executor.prefillRows == 6144 + 2049 &&
+              executor.restored == 4096 && executor.prefillRows == 8192 + 4097 &&
               counters.completed == 1 && events.failedCount == 0 &&
               counters.resources.stateCache.checkpointEntries == 1 &&
               counters.resources.stateCache.checkpointRetirements == 0,
@@ -197,8 +197,11 @@ void testCancelledPrefillRecoversFromItsDiskCheckpoint() {
 // A final state refused beside another lane's write leaves the disk checkpoint, and the next turn
 // resumes from it, whether the request was cancelled or completed.
 void testFailedFinalStateKeepsTheDiskCheckpoint() {
+  // Leave one command for the disk write to land before the next capture.
+  constexpr uint32_t interval = 2 * model::ExecutionLimits::prefillTokenBudget;
+  constexpr uint32_t afterWrite = interval + model::ExecutionLimits::prefillTokenBudget;
   for (bool cancel : {true, false}) {
-    test::TestKvStorage storage(512, 4096, 4);
+    test::TestKvStorage storage(1024, 4096, 4);
     KvPool pool(storage, 0);
     engine::Cache cache(pool, nullptr, nullptr);
     Executor executor;
@@ -207,19 +210,19 @@ void testFailedFinalStateKeepsTheDiskCheckpoint() {
     executor.stateTier->ready = true;
     executor.restoreControl->promotionDenied = true;
     Events events;
-    engine::Engine engine(test::engineConfig(), cache, executor, events);
+    engine::Engine engine(test::engineConfig({.prefillCheckpointTokens = interval}), cache, executor, events);
     guardReleases(storage, engine);
-    const std::vector<uint32_t> prompt(2 * kPrefillCheckpointTokens + 1, 65);
+    const std::vector<uint32_t> prompt(2 * interval + 1, 65);
     EngineRequest decoding = request(610, prompt);
     decoding.maxNewTokens = 64;
     engine.submit(decoding);
     for (uint32_t step = 0; step < 128; ++step) {
       static_cast<void>(engine.tick(step + 1));
-      if (!engine.commandInFlight() && executor.requests.at(610).position == 6144)
+      if (!engine.commandInFlight() && executor.requests.at(610).position == afterWrite)
         break;
     }
     auto counters = engine.snapshot();
-    require(!engine.commandInFlight() && executor.requests.at(610).position == 6144 &&
+    require(!engine.commandInFlight() && executor.requests.at(610).position == afterWrite &&
                 counters.checkpointPublications == 1 && counters.diskStatePublications == 1 &&
                 counters.resources.stateCache.checkpointEntries == 1,
             "the checkpoint did not go to disk");
@@ -249,8 +252,8 @@ void testFailedFinalStateKeepsTheDiskCheckpoint() {
     executor.restoreControl->ready = true;
     runUntilIdle(engine);
     counters = engine.snapshot();
-    require(events.starts.back() == 4096 &&
-                executor.restored == 4096 && counters.cancelled == (cancel ? 1U : 0U) &&
+    require(events.starts.back() == interval &&
+                executor.restored == interval && counters.cancelled == (cancel ? 1U : 0U) &&
                 counters.completed == (cancel ? 2U : 3U) && events.failedCount == 0 &&
                 counters.resources.stateCache.checkpointEntries == 1 &&
                 counters.resources.stateCache.checkpointRetirements == 0,
@@ -261,7 +264,10 @@ void testFailedFinalStateKeepsTheDiskCheckpoint() {
 // A disk checkpoint stays the recovery point until its successor is published; a retry resumes
 // from it.
 void testDiskCheckpointStaysUntilItsSuccessorIsPublished() {
-  test::TestKvStorage storage(512, 4096, 4);
+  // Leave one command for the disk write to land before the next capture.
+  constexpr uint32_t interval = 2 * model::ExecutionLimits::prefillTokenBudget;
+  constexpr uint32_t afterWrite = interval + model::ExecutionLimits::prefillTokenBudget;
+  test::TestKvStorage storage(1024, 4096, 4);
   KvPool pool(storage, 0);
   engine::Cache cache(pool, nullptr, nullptr);
   Executor executor;
@@ -270,18 +276,18 @@ void testDiskCheckpointStaysUntilItsSuccessorIsPublished() {
   executor.stateTier->ready = true;
   executor.restoreControl->promotionDenied = true;
   Events events;
-  engine::Engine engine(test::engineConfig(), cache, executor, events);
+  engine::Engine engine(test::engineConfig({.prefillCheckpointTokens = interval}), cache, executor, events);
   guardReleases(storage, engine);
-  // Checkpoints at 4096 and 8192, the replay point at 12288.
-  const std::vector<uint32_t> prompt(3 * kPrefillCheckpointTokens + 1, 67);
+  // Checkpoints at 8192 and 16384, the replay point at 24576.
+  const std::vector<uint32_t> prompt(3 * interval + 1, 67);
   engine.submit(request(620, prompt));
   for (uint32_t step = 0; step < 128; ++step) {
     static_cast<void>(engine.tick(step + 1));
-    if (!engine.commandInFlight() && executor.requests.at(620).position == 6144)
+    if (!engine.commandInFlight() && executor.requests.at(620).position == afterWrite)
       break;
   }
   auto counters = engine.snapshot();
-  require(!engine.commandInFlight() && executor.requests.at(620).position == 6144 &&
+  require(!engine.commandInFlight() && executor.requests.at(620).position == afterWrite &&
               counters.checkpointPublications == 1 && counters.diskStatePublications == 1 &&
               counters.resources.stateCache.checkpointEntries == 1 &&
               counters.resources.stateCache.bytes == 0,
@@ -296,7 +302,7 @@ void testDiskCheckpointStaysUntilItsSuccessorIsPublished() {
           "the next checkpoint was not refused beside the other lane's write");
   require(counters.resources.stateCache.checkpointEntries == 1 &&
               counters.resources.stateCache.checkpointRetirements == 0 &&
-              cache.probe(prompt, {}).cachedTokens() == kPrefillCheckpointTokens,
+              cache.probe(prompt, {}).cachedTokens() == interval,
           "a checkpoint that was not published retired the one on disk");
   engine.cancel(620, 0.0);
   executor.stateTier->ready = true;
@@ -305,8 +311,8 @@ void testDiskCheckpointStaysUntilItsSuccessorIsPublished() {
   static_cast<void>(engine.tick(2000));
   executor.restoreControl->ready = true;
   runUntilIdle(engine);
-  require(events.starts.back() == kPrefillCheckpointTokens &&
-              executor.restored == kPrefillCheckpointTokens && events.failedCount == 0,
+  require(events.starts.back() == interval &&
+              executor.restored == interval && events.failedCount == 0,
           "the retry did not resume from the checkpoint on disk");
 }
 
@@ -619,7 +625,7 @@ void testReplayPointsAreWrittenBehind() {
              resources.kvTier.copies == 64 && resources.pool.pagesPrefix >= 64 &&
              resources.stateCache.bytes >= 64 && resources.stateCache.diskBytes == diskBytes + 64;
     }
-    test::TestKvStorage storage{1024, 4096, 4};
+    test::TestKvStorage storage{2048, 4096, 4};
     KvPool pool{storage, 0};
     test::TestKvTier tier;
     engine::Cache cache;
@@ -653,7 +659,7 @@ void testReplayPointsAreWrittenBehind() {
     require(fixture.tier.demotions == fixture.writes && fixture.engine.snapshot().writeBehind.waiting == 1,
             "a temporary tier wrote a point ahead while no lane asked for memory");
     double now = fixture.now + 2 * WriteBehind::kDelayMilliseconds;
-    EngineRequest ahead = request(2, std::vector<uint32_t>(16384, 9));
+    EngineRequest ahead = request(2, std::vector<uint32_t>(8 * model::ExecutionLimits::prefillTokenBudget, 9));
     ahead.deadlineMilliseconds = 1e9;
     fixture.engine.submit(std::move(ahead));
     for (uint32_t step = 0; step < 8 && fixture.tier.demotions == fixture.writes; ++step)
@@ -729,7 +735,7 @@ void testReplyStateLeavesTheReplayPointWrittenBehind() {
 // copied, a reclaim frees the conversation at once, writing nothing.
 void testFinishedConversationsLeaveAtOnce() {
   for (const bool persistent : {false, true}) {
-    test::TestKvStorage storage{1024, 4096, 4};
+    test::TestKvStorage storage{2048, 4096, 4};
     KvPool pool{storage, 0};
     test::TestKvTier tier(persistent);
     tier.transferLimit = 64;
@@ -762,7 +768,7 @@ void testFinishedConversationsLeaveAtOnce() {
     engine.cancel(1, 0.0);
     tickUntil(engine, now, [&] { return idle(engine); }, "the request did not end");
     if (!persistent) {
-      EngineRequest ahead = request(2, std::vector<uint32_t>(16384, 9));
+      EngineRequest ahead = request(2, std::vector<uint32_t>(8 * model::ExecutionLimits::prefillTokenBudget, 9));
       ahead.deadlineMilliseconds = 1e9;
       engine.submit(std::move(ahead));
     }
@@ -1926,11 +1932,11 @@ void testALaterPromptWaitsForARestoringPromptThatLeadsIt() {
   constexpr uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
   // The rows the restoring prompt has past the 64 tokens whose state is on
   // disk, the later prompt's, and whether the later one runs during the
-  // read: 1500 rows end in one command (beside 640 a plan of both would not
-  // hold them), 3100 leave 1052 against 3000, 5200 leave 3152.
+  // read: 3000 rows end in one command (beside 1280 a plan of both would not
+  // hold them), 6200 leave 2104 against 6000, 10400 leave 6304.
   for (const auto &[restoring, later, meanwhile] :
-       {std::tuple{640u, 1500u, true}, {3000u, 3100u, true}, {3000u, 5200u, false}}) {
-    test::TestKvStorage storage(512, 4096, 4);
+       {std::tuple{1280u, 3000u, true}, {6000u, 6200u, true}, {6000u, 10400u, false}}) {
+    test::TestKvStorage storage(1024, 4096, 4);
     KvPool pool(storage, 0);
     engine::Cache cache(pool, nullptr, nullptr);
     Executor executor;

@@ -717,6 +717,8 @@ void testTheSplitRestoresItsRunwayPages() {
   const EngineMemoryPlan plan = memoryPlan();
   constexpr uint32_t extentPages = 48;
   constexpr uint32_t runwayPages = model::ExecutionLimits::runwayPages(extentPages, 4, 1);
+  constexpr uint32_t extents = runwayPages / extentPages;
+  static_assert(extents >= 2);
   constexpr uint32_t rows = 285;
   constexpr uint32_t prefillPages = 9;
   for (bool refuse : {false, true}) {
@@ -747,8 +749,10 @@ void testTheSplitRestoresItsRunwayPages() {
           return actual;
         },
         [&](double) {
-          require(audits == 1 && !backing.allocated(0) && backing.allocated(1),
-                  "the audit did not trim the first extent of the runway");
+          // The audit keeps the last empty extent, so the split has to restore page zero.
+          require(audits == 1 && backing.allocated(extents - 1), "the audit did not keep the last runway extent");
+          for (uint32_t i = 0; i + 1 < extents; ++i)
+            require(!backing.allocated(i), "the audit did not trim an earlier runway extent");
           backing.growthBlocked = refuse;
           return rows;
         });
@@ -756,7 +760,7 @@ void testTheSplitRestoresItsRunwayPages() {
     std::vector<uint32_t> prefills{model::ExecutionLimits::prefillTokenBudget};
     if (!refuse)
       prefills.push_back(rows);
-    require(executor.prefillRows == prefills && backing.allocationAttempts == 3,
+    require(executor.prefillRows == prefills && backing.allocationAttempts == extents + 1,
             "the split's prefill did not follow the runway allocation's result");
     require(audits == 2 && progress == counted(7, 7) &&
                 pool.snapshot().pagesActive == 0 && pool.snapshot().pagesAllocated == extentPages,

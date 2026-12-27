@@ -54,14 +54,17 @@ uint32_t &word(const metal::MetalBuffer &buffer, uint64_t byteOffset = 0) {
   return *reinterpret_cast<uint32_t *>(bytes + byteOffset);
 }
 
-void fill(const metal::MetalBuffer &buffer, uint64_t seed) {
-  auto *bytes = static_cast<uint8_t *>(buffer.contents());
+void fillBytes(uint8_t *bytes, uint64_t count, uint64_t seed) {
   require(bytes != nullptr, "test buffer is not CPU-visible");
   uint64_t x = seed | 1;
-  for (uint64_t i = 0; i < buffer.sizeBytes(); ++i) {
+  for (uint64_t i = 0; i < count; ++i) {
     x ^= x << 13; x ^= x >> 7; x ^= x << 17;
     bytes[i] = static_cast<uint8_t>(x);
   }
+}
+
+void fill(const metal::MetalBuffer &buffer, uint64_t seed) {
+  fillBytes(static_cast<uint8_t *>(buffer.contents()), buffer.sizeBytes(), seed);
 }
 
 std::vector<uint8_t> bytesOf(const metal::MetalBuffer &buffer) {
@@ -97,23 +100,26 @@ uint64_t releaseAllIdle(model::QwenStateStorage &storage, bool keepLane) {
   return released;
 }
 
+void fillRecurrent(void *data, const model::GdnStateLayout &layout, uint64_t &x) {
+  const uint64_t values = uint64_t{layout.recurrentGroups} * layout.recurrentRows * layout.recurrentColumns;
+  for (uint64_t i = 0; i < values; ++i) {
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    const float value = static_cast<float>(x % 2'000'001) / 1e6F - 1.0F;
+    if (layout.format == ops::GdnStateFormat::BFloat16)
+      static_cast<uint16_t *>(data)[i] = test::codecBf16(value);
+    else
+      static_cast<float *>(data)[i] = value;
+  }
+}
+
 // Fills a lane's cell: arbitrary bytes, but for its recurrent layers, which
 // hold finite values in [-1, 1), in the layout's format, for a cached state to
 // code.
 void fillState(const model::GdnParityBuffers &cell, const model::GdnStateLayout &layout, uint64_t seed) {
   fill(cell.stateBase, seed);
   uint64_t x = seed * 2 + 1;
-  const uint64_t values = uint64_t{layout.recurrentGroups} * layout.recurrentRows * layout.recurrentColumns;
-  for (const metal::MetalBuffer &layer : cell.recurrentLayers) {
-    for (uint64_t i = 0; i < values; ++i) {
-      x ^= x << 13; x ^= x >> 7; x ^= x << 17;
-      const float value = static_cast<float>(x % 2'000'001) / 1e6F - 1.0F;
-      if (layout.format == ops::GdnStateFormat::BFloat16)
-        static_cast<uint16_t *>(layer.contents())[i] = test::codecBf16(value);
-      else
-        static_cast<float *>(layer.contents())[i] = value;
-    }
-  }
+  for (const metal::MetalBuffer &layer : cell.recurrentLayers)
+    fillRecurrent(layer.contents(), layout, x);
 }
 
 // A recurrent layer's `count` values at `at`, widened where the layout runs
@@ -1061,7 +1067,7 @@ void testAccountingAcrossCapturesAndRestores(metal::MetalBackend &backend) {
   constexpr model::GdnStateLayout kBf16State{48, 3, 10'240, 48, 128, 128, ops::GdnStateFormat::BFloat16};
   constexpr model::GdnStateLayout kAuxiliaryState{36, 3, 8192, 32, 128, 128, ops::GdnStateFormat::Float32,
                                                   2'100'003};
-  for (const model::GdnStateLayout &target : {kTargetState, kBf16State, kAuxiliaryState}) {
+  for (const model::GdnStateLayout &target : {kTargetState, kBf16State, kAuxiliaryState}) @autoreleasepool {
     const model::CompositeStateLayout layout{target, kDraftState};
     const uint64_t slot = model::SlotFile::slotBytesFor(layout.cachedBytes());
     MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0);
@@ -1075,32 +1081,47 @@ void testAccountingAcrossCapturesAndRestores(metal::MetalBackend &backend) {
         require(static_cast<bool>(storage.tryActivateLane(lane, 100 + lane)), "a lane's activation failed");
       const uint64_t lanes = storage.actualAllocatedBytes();
       require(lanes == 4 * layout.laneBytes(), "four lanes did not take four lanes' bytes");
+      // Fourteen full reference images can take over 2 GiB beside the
+      // lanes. Keep the generating step instead. Check the reconstruction
+      // against the original reference at capture and every byte on restore.
+      const auto expected = [&](uint64_t step) {
+        std::vector<std::vector<uint8_t>> image(2);
+        image[0].resize(target.cellBytes());
+        image[1].resize(kDraftState.windowBytes());
+        fillBytes(image[0].data(), image[0].size(), step + 1);
+        fillBytes(image[1].data(), image[1].size(), step + 1000);
+        uint64_t x = (step + 1) * 2 + 1;
+        for (uint32_t layer = 0; layer < target.layers; ++layer)
+          fillRecurrent(image[0].data() + target.convolutionBytes() + layer * target.recurrentLayerBytes(), target, x);
+        decodeRecurrent(image[0], target);
+        return image;
+      };
       struct Kept {
         std::shared_ptr<const CompositeState> state;
-        std::vector<std::vector<uint8_t>> image; // what restoring it reproduces
+        uint64_t step;
       };
       std::deque<Kept> ram, disk;
       uint32_t direct = 0, demotions = 0, ramRestores = 0, diskRestores = 0, promotions = 0;
       // 36 steps take every path and fill both lists past their bounds.
-      for (uint64_t step = 0; step < 36; ++step) {
+      for (uint64_t step = 0; step < 36; ++step) @autoreleasepool {
         const uint32_t lane = static_cast<uint32_t>(step % 4);
         fillState(storage.current(lane), target, step + 1);
         fill(storage.window(lane), step + 1000);
         storage.updateLengths(lane, published(4096 + 64 * step));
-        const std::vector<std::vector<uint8_t>> image = restoredImage(storage, lane);
+        require(restoredImage(storage, lane) == expected(step), "the reference image did not reproduce the capture");
         if (step % 7 == 6) {
           // Straight from the lane to the SSD.
           auto write = storage.snapshotToDisk(lane, {});
           require(write && finishWhenReady(*write), "a direct disk write failed");
-          disk.push_back({write->state(), image});
+          disk.push_back({write->state(), step});
           ++direct;
         } else if (auto state = storage.snapshot(lane)) {
-          ram.push_back({state, image});
+          ram.push_back({state, step});
         }
         if (step % 3 == 2 && !ram.empty() && ram.front().state->canOffload()) {
           auto write = ram.front().state->offload({});
           require(write && finishWhenReady(*write), "a demotion failed");
-          disk.push_back({write->state(), ram.front().image});
+          disk.push_back({write->state(), ram.front().step});
           ram.pop_front();
           ++demotions;
         }
@@ -1108,7 +1129,7 @@ void testAccountingAcrossCapturesAndRestores(metal::MetalBackend &backend) {
           const uint32_t into = (lane + 1) % 4;
           const Kept &kept = ram[step % ram.size()];
           require(!storage.beginRestore(into, *kept.state, true, {}, [] {}), "a RAM restore returned a read");
-          require(stateImage(storage, into) == kept.image, "a RAM restore did not reproduce its state's codes");
+          require(stateImage(storage, into) == expected(kept.step), "a RAM restore did not reproduce its state's codes");
           ++ramRestores;
         }
         if (step % 5 == 4 && !disk.empty()) {
@@ -1116,13 +1137,13 @@ void testAccountingAcrossCapturesAndRestores(metal::MetalBackend &backend) {
           const Kept kept = disk[step % disk.size()];
           auto read = storage.beginRestore(into, *kept.state, step % 2 == 0, {}, [] {});
           require(read && finishWhenReady(*read), "an SSD restore failed");
-          require(stateImage(storage, into) == kept.image, "an SSD restore did not reproduce its state's codes");
+          require(stateImage(storage, into) == expected(kept.step), "an SSD restore did not reproduce its state's codes");
           ++diskRestores;
           if (auto promoted = read->snapshot()) {
             const uint32_t other = (into + 1) % 4;
             require(!storage.beginRestore(other, *promoted, true, {}, [] {}), "a promoted restore returned a read");
-            require(stateImage(storage, other) == kept.image, "a promoted copy did not restore the disk copy's codes");
-            ram.push_back({promoted, kept.image});
+            require(stateImage(storage, other) == expected(kept.step), "a promoted copy did not restore the disk copy's codes");
+            ram.push_back({promoted, kept.step});
             ++promotions;
           }
         }

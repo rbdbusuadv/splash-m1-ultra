@@ -31,7 +31,8 @@ using test::TimingProfile;
 
 // What a profile takes for a recorded command of one lane from position 0
 // at the residency it was measured at.
-test::CommandTimes timesOf(const TimingProfile &profile, const MeasuredCommand &command) {
+test::CommandTimes timesOf(TimingProfile profile, const MeasuredCommand &command) {
+  profile.chunkRows = test::kRecordedChunkRows;
   const TimedWork work(profile);
   if (command.warmup)
     return work.warmupTimes(command.rows);
@@ -51,14 +52,14 @@ std::pair<double, double> errors(const TimingProfile &profile, std::span<const M
   return {worst, sum / commands.size()};
 }
 
-// A prompt as the engine runs it on a target without passes: commands of
-// one chunk's rows from its position.
-double promptMilliseconds(const TimingProfile &profile, const MeasuredPrompt &prompt) {
+// A recorded prompt used one command per recorded chunk, from its position.
+double promptMilliseconds(TimingProfile profile, const MeasuredPrompt &prompt) {
+  profile.chunkRows = test::kRecordedChunkRows;
   const TimedWork work(profile);
   double total = 0.0;
   for (uint32_t done = 0; done < prompt.rows;) {
     const model::PrefillLane lane{.position = prompt.position + done,
-                                  .rows = std::min(prompt.rows - done, model::ExecutionLimits::prefillTokenBudget)};
+                                  .rows = std::min(prompt.rows - done, profile.chunkRows)};
     total += work.times({&lane, 1}, 0, 1).wallMilliseconds;
     done += lane.rows;
   }

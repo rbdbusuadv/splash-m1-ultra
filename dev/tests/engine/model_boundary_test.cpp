@@ -87,7 +87,7 @@ void requireKeeps(const Command &command, std::string_view message,
 
 void testCommandsWithinTheLimitsBreakNoRule() {
   requireKeeps(command(WorkKind::Decode, {0, 0, 0, 0}), "a decode of four lanes broke a rule");
-  requireKeeps(prefill({500, 500, 500, 548}), "four lanes within a chunk broke a rule");
+  requireKeeps(prefill({500, 500, 500, kChunk - 1500}), "four lanes within a chunk broke a rule");
   requireKeeps(prefill({1000, 4 * kChunk - 1000}, 1),
                "a command's rows with one lane past a chunk and one streaming broke a rule");
   requireKeeps(inPasses(47, 48, 47), "the last of the most passes broke a rule");
@@ -126,7 +126,7 @@ void testRowsPastTheCommandsBreakTheRowRule() {
 }
 
 void testTwoLanesPastAChunkBreakTheChunkRule() {
-  requireBreaks(prefill({3000, 2000}), "run past", "two lanes past a chunk broke no rule");
+  requireBreaks(prefill({kChunk + 1, kChunk}), "run past", "two lanes past a chunk broke no rule");
   requireBreaks(prefill({kChunk - 1, 2, kChunk}), "run past",
                 "a lane of two rows across a chunk's end and one past the next broke no rule");
 }
@@ -138,13 +138,13 @@ void testLanesPastAChunkAreTheModels() {
                                        .maximumPasses = 48,
                                        .lanesPastChunk = model::ExecutionLimits::defaultLanes,
                                        .indexPageLanes = 1};
-  requireKeeps(prefill({3000, 2000}), "two lanes past a chunk broke a rule where the model runs them", stateless);
+  requireKeeps(prefill({kChunk + 1, kChunk}), "two lanes past a chunk broke a rule where the model runs them", stateless);
   requireKeeps(prefill({kChunk + 1, kChunk, kChunk}),
                "three lanes past a chunk broke a rule where the model runs them", stateless);
 }
 
 void testALaneEndingAtAChunkDoesNotRunPastIt() {
-  requireKeeps(prefill({kChunk, 3000}), "a lane ending at a chunk's end ran past it");
+  requireKeeps(prefill({kChunk, kChunk + 1}), "a lane ending at a chunk's end ran past it");
   requireKeeps(prefill({1000, kChunk - 1000, kChunk + 1}), "lanes ending at a chunk's end ran past it");
   requireKeeps(prefill({kChunk, kChunk, kChunk, kChunk}), "lanes of a chunk each ran past one");
 }
@@ -160,12 +160,12 @@ void testStreamingLanesPastTheModelsBreakTheIndexRule() {
 void testTheFirstRuleBrokenIsNamed() {
   requireBreaks(prefill({kChunk, kChunk, kChunk, kChunk, kChunk}), "batch width",
                 "a wide command of too many rows did not break the width first");
-  Command rows = prefill({3000, 6000});
+  Command rows = prefill({kChunk + 1, 3 * kChunk});
   rows.plan.passes = 49;
   requireBreaks(rows, "passes", "too many passes of too many rows did not break the pass rule first");
-  requireBreaks(prefill({3000, 6000}), "rows exceed",
+  requireBreaks(prefill({kChunk + 1, 3 * kChunk}), "rows exceed",
                 "too many rows in two lanes past a chunk did not break the row rule first");
-  requireBreaks(prefill({3000, 2000}, 2), "run past",
+  requireBreaks(prefill({kChunk + 1, kChunk}, 2), "run past",
                 "two streaming lanes past a chunk did not break the chunk rule first");
 }
 
@@ -213,8 +213,12 @@ void testAWindowedLayerSaturatesAtItsWindow() {
 
 void testABlockSparseLayerSaturatesAtTheSelectionAndTail() {
   const model::AttentionReach sparse{.denseHistoryTokens = 2048, .selectedTokens = 512, .blockTokens = 64};
-  require(model::attentionPairs(sparse, 0, kChunk) == model::denseAttentionPairs(0, kChunk),
+  // The sparse cutoff is model-specific. A prefill chunk can now straddle it.
+  const uint32_t lastDense = sparse.denseHistoryTokens + sparse.blockTokens - 1;
+  require(model::attentionPairs(sparse, 0, lastDense) == model::denseAttentionPairs(0, lastDense),
           "rows within the dense history did not attend every key");
+  require(model::attentionPairs(sparse, lastDense, 1) == sparse.selectedTokens,
+          "the first full block past the dense history did not use the selection");
   // A block of rows past it attends the selection and, row by row, 1 to 63
   // keys after the last complete block, and then none, at any depth.
   require(model::attentionPairs(sparse, 64000, 64) == 64 * 512 + 63 * 64 / 2 &&

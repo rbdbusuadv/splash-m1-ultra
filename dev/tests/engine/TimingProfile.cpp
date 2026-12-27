@@ -208,6 +208,9 @@ const TimingProfile k35BStudio18G = [] {
       .layers = 40,
       .attentionEvery = 4,
       .turnaroundMilliseconds = 60.0,
+      // The 35B burst replays a measured schedule. In particular the
+      // starts of cache writes are timed against these costs.
+      .chunkRows = kRecordedChunkRows,
       .chunkMilliseconds = 486.6 - 60.0 - 370.0,
       .megapairMilliseconds = 0.3713,
       .weightBytesPerMillisecond = 12.4e6,

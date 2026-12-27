@@ -263,8 +263,8 @@ struct Spilling {
 
   // A governed fixture, its governor's limit kGovernedLimitBytes.
   explicit Spilling(Governed, uint32_t slots, bool always = true, Extent extent = {4},
-                    const std::function<void(Executor &)> &shape = {})
-      : Spilling(slots, always, 100'000, 0, extent, shape, {.limitBytes = kGovernedLimitBytes}, true) {}
+                    const std::function<void(Executor &)> &shape = {}, Pages pages = {})
+      : Spilling(slots, always, 100'000, 0, extent, shape, {.limitBytes = kGovernedLimitBytes}, true, pages) {}
   static constexpr uint64_t kGovernedLimitBytes = 1ULL << 20;
 
   static engine::EngineConfig config(bool always, uint32_t residentTokens, GovernedHost &host, Pages pages = {},
